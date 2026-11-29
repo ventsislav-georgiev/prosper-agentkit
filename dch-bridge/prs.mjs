@@ -120,11 +120,12 @@ const GONE = /Could not resolve to a (Repository|PullRequest)/;
 // files carry `open: []`, which means none. Consumers render these as links, so
 // only exact PR URLs pass (parseUrl, any plain host), and repo and num come from the URL itself.
 export function prMeta(state) {
-  const open = state.open && !Array.isArray(state.open) ? Object.entries(state.open) : [];
+  const open = (state.open && !Array.isArray(state.open) ? Object.entries(state.open) : [])
+    .map(([url, pr]) => [parseUrl(url), url, pr])
+    .filter(([m]) => m);
   return {
+    open_total: open.length, // every open PR, while the list is capped at 50 and trimmed to dch's size caps
     open: open
-      .map(([url, pr]) => [parseUrl(url), url, pr])
-      .filter(([m]) => m)
       .slice(0, 50)
       .map(([m, url, pr]) => ({ url, repo: m.repo, num: m.num, title: clean(pr?.title).slice(0, 120), ...statusOf(pr) })),
     merged: Number(state.merged) || 0,
