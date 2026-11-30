@@ -125,6 +125,8 @@ export function prMeta(state) {
     .filter(([m]) => m);
   return {
     open_total: open.length, // every open PR, while the list is capped at 50 and trimmed to dch's size caps
+    // epoch seconds of the last successful gh status read; left out when there never was one
+    ...(Number(state.statusAt) > 0 ? { checked: Math.floor(Number(state.statusAt) / 1000) } : {}),
     open: open
       .slice(0, 50)
       .map(([m, url, pr]) => ({ url, repo: m.repo, num: m.num, title: clean(pr?.title).slice(0, 120), ...statusOf(pr) })),
@@ -157,6 +159,7 @@ function refresh(sid) {
   const state = load(sid);
   state.open ??= {};
   state.mergedUrls ??= [];
+  let reads = 0, failed = false;
   for (const [url, pr] of Object.entries(state.open)) {
     const ref = parseUrl(url);
     if (!ref) { delete state.open[url]; continue; } // a state file edited by hand: never handed to gh
@@ -172,7 +175,7 @@ function refresh(sid) {
       if (out.errors?.some((x) => GONE.test(String(x?.message)))) { delete state.open[url]; continue; }
       info = out.data?.repository?.pullRequest;
       if (info === null) { delete state.open[url]; continue; } // null pullRequest: no such PR
-      if (!info) continue;
+      if (!info) { failed = true; continue; }
     } catch (e) {
       // GitHub says the repo or PR does not exist: a bogus ref (a test fixture
       // like o/r#12), never coming back, so drop it. Anything else is network
@@ -180,8 +183,9 @@ function refresh(sid) {
       if (GONE.test(`${e.stderr ?? ''}${e.stdout ?? ''}`)) { delete state.open[url]; continue; }
       // gh exits 1 on a partial errors[] too: use the PR it still printed, so a merge is counted
       try { info = JSON.parse(e.stdout).data?.repository?.pullRequest; } catch { /* no JSON: network or timeout */ }
-      if (!info) continue;
+      if (!info) { failed = true; continue; }
     }
+    reads++;
     if (info.state === 'MERGED') {
       state.merged = (state.merged ?? 0) + 1;
       state.mergedUrls.push(url);
@@ -194,7 +198,9 @@ function refresh(sid) {
       Object.assign(pr, statusFrom(info));
     }
   }
-  state.checkedAt = Date.now();
+  state.checkedAt = Date.now(); // the attempt, success or not: it only paces the next try
+  // statusAt is the last pass in which gh answered for every PR; a failed or empty pass leaves it alone, so it never overstates freshness
+  if (reads && !failed) state.statusAt = Date.now();
   save(sid, state);
 }
 
