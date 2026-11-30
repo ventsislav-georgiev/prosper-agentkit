@@ -176,7 +176,8 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   unresolved review threads and failing or pending checks, one line per change. It reruns jobs that failed without a
   failed step (runner or network trouble), holds while the status page in `actions_status_url` reports an Actions
   outage, and with a local repo folder
-  pushes an empty commit as the last retrigger. It merges the pull request once it is approved, green and has no
+  pushes an empty commit as the last retrigger (never on an approved pull request: the new head would dismiss the
+  approvals, so it exits 3 asking for a rerun by hand). It merges the pull request once it is approved, green and has no
   requested reviewer (`AUTOMERGE=0` only watches; `MERGE_METHOD=merge|rebase|squash`, default `squash`). It exits 0
   when the pull request is merged or closed, and 3 when only the author can move it, with the next action on the last
   line: new review comments on an unresolved thread, unresolved threads already open when the watch starts, a draft,

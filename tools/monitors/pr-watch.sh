@@ -191,6 +191,12 @@ heal() {
   fi
   # A new commit cures only runs that never ran their code; on a real failure it moves the head, dismisses approvals
   # and restarts the review.
+  # An approved PR would lose its approvals to the new head, so it is left for a human rerun.
+  if [[ -n "$REPO_DIR" && "${_rest:-}" == APPROVED ]] && { [[ "${no_checks:-0}" -eq 1 ]] || infra_failure; }; then
+    log "$reason — approved PR; not pushing an empty commit (it would dismiss approvals); rerun by hand"
+    [[ -n "${ci_bad:-}" ]] && ci_red_exit
+    owe "$reason — approved PR; rerun by hand"
+  fi
   if { [[ "${no_checks:-0}" -eq 1 ]] || infra_failure; } && empty_commit; then
     reruns=0
     cooldown=$STUCK_POLLS
