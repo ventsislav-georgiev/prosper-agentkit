@@ -103,9 +103,10 @@ function statusFrom(p) {
   const ci = CI[p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state];
   if (ci) o.ci = ci;
   if (REVIEW[p.reviewDecision]) o.review = REVIEW[p.reviewDecision];
-  // shortcut: first 100 threads only, upgrade to paging if a PR passes 100 review threads
-  if (Array.isArray(p.reviewThreads?.nodes)) o.threads = p.reviewThreads.nodes.filter((t) => t?.isResolved === false).length;
+  // shortcut: only the first 100 threads are fetched, so past 100 `threads` is left out (unknown), upgrade to paging to count them
   const tt = p.reviewThreads?.totalCount;
+  const tn = p.reviewThreads?.nodes;
+  if (Array.isArray(tn) && Number.isInteger(tt) && tt <= 100 && tn.length === tt) o.threads = tn.filter((t) => t?.isResolved === false).length;
   if (Number.isInteger(tt)) o.threads_total = tt;
   const rev = p.latestOpinionatedReviews?.nodes; // already the latest per reviewer
   if (Array.isArray(rev)) o.approvals = rev.filter((r) => r?.state === 'APPROVED').length;
