@@ -73,6 +73,8 @@ INTERVAL=${INTERVAL:-300}
 AUTOMERGE=${AUTOMERGE:-1}          # 0 to only watch, never merge
 MERGE_METHOD=${MERGE_METHOD:-squash}
 STUCK_POLLS=${STUCK_POLLS:-6}      # ~30 min at the default interval
+PR_WATCH_SETTLE=${PR_WATCH_SETTLE:-60} # seconds after first seeing a head sha before any merge
+[[ "$PR_WATCH_SETTLE" =~ ^[0-9]+$ ]] || PR_WATCH_SETTLE=60  # a non-number would read as 0 and drop the window
 ESCALATE_AFTER=${ESCALATE_AFTER:-2} # reruns per head sha before pushing an empty commit
 # The bot whose CHANGES_REQUESTED re-runs only on a push or a comment starting with `/ai-review`. A value that starts
 # with ^ or ends with $ is a regex (REST logins carry "[bot]", GraphQL drops it); any other value is one exact login.
@@ -352,7 +354,32 @@ mergeable_now() {
   case "$_rest" in CHANGES_REQUESTED | REVIEW_REQUIRED) return 1 ;; esac
   draft_reviewers=$(gh pr view "$PR" "${R[@]}" --json isDraft,reviewRequests \
     -q '(.isDraft|tostring)+" "+(.reviewRequests|length|tostring)' 2>/dev/null) || return 1
-  [[ "$draft_reviewers" == false\ * ]]
+  [[ "$draft_reviewers" == false\ * ]] || return 1
+  head_checks_done
+}
+
+# A push moves the head between the reads: CLEAN and `gh pr checks` can describe different heads, an old head's
+# list can still be served, and a fast check from another app can finish before CI has registered its own. So the
+# merge also needs, in one read, the head and its own rollup: the head the state line was read on, at least one
+# context on that exact commit, none pending or failed, and PR_WATCH_SETTLE seconds since this watch first saw it.
+# shortcut: the first 100 contexts only (`gh pr checks` still counts the rest as pending); page when a repo has more.
+head_checks_done() {
+  local age roll oid coid total pend failed
+  age=$(($(date +%s) - ${head_seen_at:-$(date +%s)}))
+  if [[ $age -lt $PR_WATCH_SETTLE ]]; then
+    [[ "${settle_logged:-}" == "$sha" ]] || log "head ${sha:0:7} is ${age}s old: waiting for its checks"
+    settle_logged="$sha"
+    return 1
+  fi
+  roll=$(gh api graphql \
+    -f query='query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){headRefOid commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion} ... on StatusContext{context state}}}}}}}}}}' \
+    -f o="${REPO%%/*}" -f n="${REPO##*/}" -F p="$PR_NUM" \
+    -q '.data.repository.pullRequest as $pr | ($pr.commits.nodes[0].commit // {}) as $c
+        | [($c.statusCheckRollup.contexts.nodes // [])[]] as $x
+        | "\($pr.headRefOid // "-") \($c.oid // "-") \($x|length) \([$x[]|select((.status // "COMPLETED") != "COMPLETED" or ((.state // "")|test("^(PENDING|EXPECTED)$")))]|length) \([$x[]|select((.conclusion // .state // "")|test("^(FAILURE|ERROR|TIMED_OUT|STARTUP_FAILURE|ACTION_REQUIRED)$"))]|length)"' 2>/dev/null) || return 1
+  read -r oid coid total pend failed <<<"$roll"
+  [[ -n "$sha" && "$oid" == "$sha" && "$coid" == "$sha" ]] || return 1
+  [[ "$total" =~ ^[0-9]+$ && $total -gt 0 && "$pend" == 0 && "$failed" == 0 ]]
 }
 
 merge_now() {
@@ -443,6 +470,7 @@ while true; do
   if [[ "$new_sha" != "$sha" ]]; then
     sha="$new_sha"
     reruns=0
+    head_seen_at=$(date +%s)
   fi
 
   # An empty check list means "nothing attached" only when gh says so.
@@ -465,7 +493,7 @@ while true; do
   # (PRRT_...) held open by agreement; they do not count as owed by the author.
   threads=$(gh api graphql \
     -f query='query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){reviews(last:20,states:[CHANGES_REQUESTED]){nodes{commit{oid} author{login}}} latestReview:reviews(last:1){nodes{submittedAt state author{login}}} reviewThreads(last:100){nodes{id isResolved path opener:comments(first:1){nodes{databaseId author{login}}} comments(last:1){nodes{databaseId}}}}}}}' \
-    -F o="${REPO%%/*}" -F n="${REPO##*/}" -F p="$PR_NUM" \
+    -f o="${REPO%%/*}" -f n="${REPO##*/}" -F p="$PR_NUM" \
     -q '.data.repository.pullRequest as $pr
         | ((env.PR_WATCH_HELD_THREADS // "") | split(",") | map(select(length > 0))) as $held
         | [$pr.reviewThreads.nodes[]|select(.isResolved==false)|select(.id as $i|($held|index($i))|not)] as $u
