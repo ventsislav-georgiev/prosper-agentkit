@@ -154,7 +154,7 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   `expiry`, `byproject`, `tokens`, `ctxsize`, `revive`, `points`, `accounts`, `fit`, `compact`, `supervisor`, `floor`,
   `entries` (worker tokens and $ per ledger entry and tier as JSON, for `todo.py stats`; under the kit runner it writes `$KIT_STATE_DIR/spend/entries.json` unless `--out` names a file or `-`),
   `stats [--group NAME=a,b ...] [--sessions a,b] [--since 7d|T] [--until T] --json [--out FILE]` (the stats modal's one
-  source, schema 2: `totals` over every session active in the window, `groups` in the order given with members,
+  source, schema 1 (later keys are additive): `totals` over every session active in the window, `groups` in the order given with members,
   `totals`, `week_points` (the group's points inside each account's current reset week only, not the window), `qa_spend`
   and `qa_share` (members named `*-qa`: their dollars and their 0..1 share of the group's spend), `defects`
   {`count`, `fail_reviews`, `qa_findings`} (window, by the members' ledger projects: each fail review on those projects'

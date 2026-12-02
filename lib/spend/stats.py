@@ -1,4 +1,4 @@
-"""Stats for the stats modal as JSON (schema 2): totals, each group, each session. See spend-report.py's usage.
+"""Stats for the stats modal as JSON (schema 1): totals, each group, each session. See spend-report.py's usage.
 
 A session is every main transcript of that name (custom title, else agent name, else file id) and its workers
 (entries.py ties them to entries and tiers). Points: each account's measured weekly-utilization rise (points.py) is
@@ -250,7 +250,7 @@ def stats(groups, start, end, mains, workers, rows, led, known, small, defects=(
     r = {x: session(x, paths.get(x, []), mains, workers, got.get(x, []), led, lab) for x in sorted(active) + sorted(grouped - active)}
     defects = [(n, (led.get(p) or {}).get("alias_of") or p, *e) for n, p, *e in defects]   # an alias's events count for its project
     proj = lambda xs: {r[x]["ledger_project"] for x in xs} - {None}
-    return rounded({"schema": 2, "window": {"since": iso(start), "until": iso(end)},
+    return rounded({"schema": 1, "window": {"since": iso(start), "until": iso(end)},
                     "totals": {**total([r[x] for x in sorted(active)]),
                                "defects": defect_count(proj(r), proj(x for x in r if x.endswith("-qa")), defects)},
                     "groups": [{"name": g, "members": ms, "totals": total([r[x] for x in ms]),
