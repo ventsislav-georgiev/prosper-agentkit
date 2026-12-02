@@ -16,6 +16,12 @@ def price(model):
     return P[next((k for k in P if k in model), "opus")]
 
 
+def cost(model, i, cw, cw1, cr, out):
+    """One call's list-price dollars (cw = all cache writes, cw1 = the 1h part of them)."""
+    pi, po, pr = price(model)
+    return (((cw - cw1) * 1.25 + cw1 * 2 + i) * pi + cr * pr + out * po) / 1e6
+
+
 
 def ledger_uri():
     """The kit ledger, read-only, found as todo.py finds it: $LEDGER_DB, else $KIT_LEDGER_DB, else $KIT_STATE_DIR/ledger.sqlite3, else

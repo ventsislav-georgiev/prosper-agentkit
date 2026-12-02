@@ -1,5 +1,6 @@
 """What fills a main session's context between compactions: compact.py <transcript.jsonl> [since 'YYYY-MM-DD HH:MM']"""
 import json, sys, re
+from cache import compacted
 from collections import defaultdict
 from datetime import datetime
 path = sys.argv[1]
@@ -53,7 +54,7 @@ for line in open(path, errors="replace"):
                     adds.append((t, "result: " + n, size(b.get("content"))))
                 elif b.get("type") == "text": adds.append((t, kind(b.get("text", "")), len(b.get("text", ""))))
 calls.sort()
-comps = [i for i in range(1, len(calls)) if calls[i][1] < 0.6 * calls[i - 1][1] and calls[i - 1][1] > 100000]
+comps = [i for i in range(1, len(calls)) if compacted(calls[i - 1][1], calls[i][1])]
 hours = (calls[-1][0] - calls[0][0]) / 3600 if calls else 0
 print(f"{path.split('/')[-2][-22:]}  model {calls[-1][3]}  {len(calls)} calls over {hours:.1f}h, {len(comps)} compactions = one every {hours * 60 / max(len(comps), 1):.0f} min, {len(calls) / max(len(comps), 1):.0f} calls apart")
 if comps:

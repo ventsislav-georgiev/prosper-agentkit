@@ -105,6 +105,10 @@ checks the supervisor's work before it ships.
   - `memory.py write` saves the row and rewrites that one file in the same step.
   - `memory.py delete` removes the row, then rewrites the project's memory folder.
   - `memory.py export <dir>` rewrites a folder on request; `--check` shows what would change.
+  - `memory.py classify <candidates.tsv>` writes a review list of memories that may be operator rulings; it
+    promotes nothing (`memory.py promote` does, after you confirm).
+  - `memory.py session-sweep [--dry-run]` moves the composed folders that no live or History dch session holds to
+    `~/.claude/memory-sessions/.archive/`; if dch cannot be read it moves nothing.
 - **Write only through `memory.py`:** nothing copies on a schedule. A file written straight to disk has no row, so the
   next export moves it to `memory-archive/`. It is kept, but Claude no longer loads it.
 

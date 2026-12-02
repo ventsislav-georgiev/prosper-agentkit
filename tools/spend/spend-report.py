@@ -18,6 +18,10 @@ __doc__ = """Spend review from Claude Code transcripts, Prosper's ccpool files a
   spend-report.py entries --since T [--until T] --json [--out FILE]
                                           worker tokens and $ per ledger entry and tier, each main session's split (JSON;
                                           T may also be 12h / 7d back)
+  spend-report.py stats [--group NAME=a,b ...] [--sessions a,b] [--since T] [--until T] --json [--out FILE]
+                                          stats modal JSON: totals over every active session, each group's totals,
+                                          each session's points (measured weekly delta split by $), spend, closed
+                                          entries and PRs, workers by tier with verdicts, waste; capacity (default 7d)
   spend-report.py selftest                the row-conversion and settings checks
 
 Times are local, 'YYYY-MM-DD HH:MM'. Dollars are API list prices, used only as weights.
@@ -27,7 +31,7 @@ Transcripts: $CLAUDE_CONFIG_DIR/projects, else ~/.claude/projects. ccpool: $PROS
 import os, runpy, sys
 
 CMDS = {"report", "expiry", "byproject", "tokens", "ctxsize", "revive", "points", "accounts", "fit", "compact",
-        "supervisor", "floor", "entries", "selftest"}
+        "supervisor", "floor", "entries", "stats", "selftest"}
 
 NEED = {"expiry": 2, "byproject": 2, "tokens": 2, "ctxsize": 2, "revive": 1, "compact": 1, "supervisor": 2, "entries": 2}
 
@@ -43,5 +47,6 @@ if __name__ == "__main__":
         sys.exit(f"spend-report {name}: no such transcript: {args[0]}")
     # -I leaves the script folder off sys.path; the modules live in the kit's lib/spend
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))), "lib", "spend"))
-    sys.argv = [name + ".py"] + args
-    runpy.run_module("ccdata" if name == "selftest" else name, run_name="__main__", alter_sys=True)
+    for mod, argv in ([("ccdata", []), ("stats", ["--selftest"])] if name == "selftest" else [(name, args)]):
+        sys.argv = [mod + ".py"] + argv
+        runpy.run_module(mod, run_name="__main__", alter_sys=True)

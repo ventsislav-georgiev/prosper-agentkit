@@ -44,10 +44,12 @@ def convert(r, names):
     return o
 
 
-def usage_rows():
-    """Every relayed response, oldest first."""
+def usage_rows(since=None):
+    """Every relayed response, oldest first; with since (YYYY-MM-DD) only the day files from that day on."""
     names = labels()
     for p in sorted(glob.glob(os.path.join(glob.escape(NEW), "usage", "usage-*.jsonl"))):
+        if since and os.path.basename(p)[6:16] < since:
+            continue
         for ln in open(p, errors="replace"):
             try:
                 yield convert(json.loads(ln), names)

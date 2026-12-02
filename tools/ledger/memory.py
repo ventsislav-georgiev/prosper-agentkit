@@ -16,6 +16,7 @@ import os
 import re
 import signal
 import stat
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -439,12 +440,19 @@ def cmd_session_dir(args):
     slugs = cwd_slugs(args.cwd)
     repo = next((s for s in slugs if db.execute("SELECT 1 FROM memories WHERE project_slug=? LIMIT 1", (s,)).fetchone()),
                 slugs[-1])
-    print(export_session(db, args.session, args.dch, repo)["directory"])
+    d = export_session(db, args.session, args.dch, repo)["directory"]
+    signal.alarm(0)  # the answer is ready: no late alarm may add a line or change the exit code
+    print(d)
 
 
 def session_dir_main(argv):
     def give_up(*_):
-        raise TimeoutError("session-dir took over 4 s")
+        # Answer and exit from the handler itself: the alarm can land inside the except branch below
+        # (it interrupts SQLite's busy wait), where a raise would skip the empty line (QA n2 on 32137cc).
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        sys.stderr.write("memory.py session-dir: took over 4 s\n")
+        os._exit(1)
     try:
         signal.signal(signal.SIGALRM, give_up)
         signal.alarm(4)
@@ -456,6 +464,216 @@ def session_dir_main(argv):
         print()
         print(f"memory.py session-dir: {e!r}", file=sys.stderr)
         sys.exit(1)
+
+
+# ---- classify: a review list of operator-scope candidates (never promotes) ----------------------------
+# Rule-based, no network, no model: a row is an operator ruling that applies beyond its repo when its name or
+# description carries a ruling marker and none of its repo's own vocabulary (see classify_row).
+RULING = re.compile(r"\b(operator|owner|user (?:wants|lets|asked)|rul(?:e|es|ing|ings)|standing|never|always|"
+                    r"without asking|no ask|unasked|do not|don't|must|on (?:their|the operator's) word)\b", re.I)
+GENERAL = re.compile(r"\b(prs?|pull requests?|review(?:s|er|ers)?|workers?|worktrees?|slack|ledger|classifier|peers?|"
+                     r"sessions?|supervisors?|questions?|auto-merge|commits?|push(?:es)?|ci|memor(?:y|ies)|"
+                     r"(?:sub)?agents?|drafts?|merges?|ask(?:ing)?|tests?|qa|entr(?:y|ies)|tickets?|messages?)\b", re.I)
+STACK = re.compile(r"\b(terraform|tfvars|kubectl|k8s|gke|cloud ?sql|cloud run|jira|xctest|xcuitest|xcode|swift|swiftpm|"
+                   r"sims?|simulators?|app store|wrangler|cnpg|vertex|azure|gcloud|nginx|cilium|postgres|safari|"
+                   r"macos|ios|linux|staging|prod|production|betas?|stable|appcast|notar\w*|pvc|e2e\w*)\b", re.I)
+IDENT = re.compile(r"\b(?!oq-)[a-z]+-?\d+[a-z]?\b|\b\d{1,3}(?:\.\d{1,3}){3}\b|\bv\d+\.\d+", re.I)
+STOP = set("the a an and or of to in on for by is are be it its at as with from this that not no never always only "
+           "when what who own my me i we our their them they via per each every any all one two use run new than "
+           "then so do does done get gets has have had was were operator user ask without work mine make need".split())
+
+
+def repo_terms(slug, prefix):
+    """The repo's own words: the slug's folders after the shared home prefix and the first folder below it."""
+    rest = [t for t in slug[len(prefix):].lower().split("-") if t]
+    rest = rest[1:] if len(rest) > 1 else rest
+    return {t for t in rest if len(t) >= 3} | ({"-".join(rest)} if len(rest) > 1 else set())
+
+
+def local_hits(text, terms):
+    low = text.lower()
+    hits = {t for t in terms if re.search(rf"(?<![\w-]){re.escape(t)}(?![\w-])", low)}
+    hits |= {m.group(0).lower() for m in STACK.finditer(text)}
+    hits |= {m.group(0).lower() for m in IDENT.finditer(text)}
+    return hits
+
+
+def classify_row(r, terms):
+    """yes / no / unsure, and the signals behind it."""
+    head = r["name"].replace("-", " ").replace("_", " ") + " — " + r["description"]
+    ruling = bool(RULING.search(head)) or r["type"] == "user"
+    lh = local_hits(head, terms)
+    lb = local_hits(r["body"], terms) - lh
+    gen = {m.group(0).lower() for m in GENERAL.finditer(head)}
+    why = (["ruling marker" if ruling else "no ruling marker"]
+           + ([f"repo words: {', '.join(sorted(lh))}"] if lh else [])
+           + ([f"body repo words: {len(lb)}"] if len(lb) >= 3 else [])
+           + ([f"workflow words: {', '.join(sorted(gen))}"] if gen else []))
+    if not terms:  # a home-level memory already speaks beyond any one repo
+        return ("yes" if ruling else "unsure"), why
+    if ruling and not lh:
+        return ("yes" if len(lb) < 3 else "unsure"), why
+    if ruling:
+        return ("unsure" if len(gen) >= 2 else "no"), why
+    return ("unsure" if not lh and gen else "no"), why
+
+
+def words(r):
+    out = set()
+    for w in re.findall(r"[a-z0-9]+", (r["name"].replace("-", " ") + " " + r["description"]).lower()):
+        w = re.sub(r"(ing|ed|s)$", "", w) if len(w) > 4 else w
+        if len(w) >= 3 and w not in STOP and not w.isdigit():
+            out.add(w)
+    return out
+
+
+def dedupe(rows, threshold=0.19, shared=3):
+    """Groups of rows from different slugs whose name and description share most of their words (Jaccard)."""
+    parent = list(range(len(rows)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    ws = [words(r) for r in rows]
+    for i in range(len(rows)):
+        for j in range(i + 1, len(rows)):
+            if rows[i]["slug"] == rows[j]["slug"]:
+                continue
+            both = len(ws[i] & ws[j])
+            if both >= shared and both / len(ws[i] | ws[j]) >= threshold:
+                parent[root(j)] = root(i)
+    groups = {}
+    for i in range(len(rows)):
+        groups.setdefault(root(i), []).append(i)
+    return [g for g in groups.values() if len(g) > 1]
+
+
+def cmd_classify(args):
+    """Read candidate rows (TSV: match, slug, name, type, description) and write a markdown review list.
+    Read-only: the database is opened with mode=ro and nothing is promoted."""
+    lines = [l.split("\t") for l in Path(args.candidates).read_text().splitlines() if l.strip()]
+    if lines and lines[0][:3] == ["match", "slug", "name"]:
+        lines = lines[1:]
+    db = todo.open_ro(todo.db_path())
+    rows = []
+    for n, cols in enumerate(lines, 1):
+        if len(cols) < 5:
+            raise SystemExit(f"error: {args.candidates}:{n}: expected 5 tab-separated columns")
+        match, slug, name, type_, desc = cols[:5]
+        got = db.execute("SELECT body FROM memories WHERE project_slug=? AND name=?", (slug, name)).fetchone()
+        rows.append({"match": match, "slug": slug, "name": name, "type": type_, "description": desc,
+                     "body": got["body"] if got else "", "missing": not got})
+    db.close()
+    prefix = os.path.commonprefix([r["slug"] for r in rows]) if len({r["slug"] for r in rows}) > 1 else ""
+    if any(r["slug"][len(prefix):len(prefix) + 1] not in ("", "-") for r in rows):
+        prefix = prefix[:prefix.rfind("-")]  # whole folders only
+    for r in rows:
+        r["verdict"], r["why"] = classify_row(r, repo_terms(r["slug"], prefix))
+    groups = dedupe(rows)
+    group_of = {i: k for k, g in enumerate(groups, 1) for i in g}
+    count = {v: sum(r["verdict"] == v for r in rows) for v in ("yes", "unsure", "no")}
+
+    def item(i):
+        r = rows[i]
+        dup = f" [same as group {group_of[i]}]" if i in group_of else ""
+        miss = " [no row in the database: name and description only]" if r["missing"] else ""
+        return (f"- [ ] `{r['slug']}` / `{r['name']}` ({r['type']}){dup}{miss}\n"
+                f"  {r['description']}\n  why: {'; '.join(r['why'])}\n")
+    out = [f"# Operator-scope candidates: review list\n\n"
+           f"{len(rows)} rows from {Path(args.candidates).name}: yes {count['yes']}, unsure {count['unsure']}, "
+           f"no {count['no']}; {len(groups)} groups of rows that say the same thing in different repos.\n\n"
+           "Nothing has been promoted. Tick what is an operator ruling that applies beyond its repo, then run "
+           "`memory.py promote --scope operator -- <slug> <name>` for each (one row per duplicate group).\n"]
+    out.append("\n## Same wording in different repos\n")
+    for k, g in enumerate(groups, 1):
+        out.append(f"\n### Group {k}\n\n" + "".join(f"- `{rows[i]['slug']}` / `{rows[i]['name']}` "
+                                                     f"({rows[i]['verdict']}): {rows[i]['description']}\n" for i in g))
+    for v, title in (("yes", "Yes: ruling, no repo words"), ("unsure", "Unsure"), ("no", "No: repo facts")):
+        out.append(f"\n## {title}\n\n" + "".join(item(i) for i, r in enumerate(rows) if r["verdict"] == v))
+    text = "".join(out)
+    if args.out:
+        Path(args.out).write_text(text)
+        todo.emit({"rows": len(rows), **count, "groups": len(groups), "out": args.out})
+    else:
+        sys.stdout.write(text)
+
+
+# ---- session-sweep: retire composed folders no dch session holds ------------------------------------
+def dch_rows(*argv):
+    """The JSON rows `$DCH_BIN <argv>` prints (dch on PATH by default), or None when dch cannot be read."""
+    prog = os.environ.get("DCH_BIN") or "dch"
+    try:
+        p = subprocess.run([prog, *argv], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"warning: {prog} {' '.join(argv)}: {e}", file=sys.stderr)
+        return None
+    out = p.stdout.strip()
+    if p.returncode != 0 or not out:
+        print(f"warning: {prog} {' '.join(argv)}: exit {p.returncode}, {len(out)} bytes", file=sys.stderr)
+        return None
+    try:
+        rows = json.loads(out)
+    except ValueError:
+        try:
+            rows = [json.loads(l) for l in out.splitlines() if l.strip()]  # NDJSON
+        except ValueError:
+            print(f"warning: {prog} {' '.join(argv)}: not JSON", file=sys.stderr)
+            return None
+    return rows if isinstance(rows, list) and all(isinstance(r, dict) for r in rows) else None
+
+
+def held_names(rows):
+    """Every name a session row can hold a composed folder by: dch name, alias, Claude (harness or agent) name,
+    and the folder dch handed Claude."""
+    out = set()
+    for r in rows:
+        agent = r.get("agent") if isinstance(r.get("agent"), dict) else {}
+        for v in (r.get("name"), r.get("alias"), r.get("harness"), agent.get("name")):
+            if isinstance(v, str) and v:
+                out.add(v)
+        if isinstance(r.get("memory_dir"), str) and r["memory_dir"]:
+            out.add(Path(r["memory_dir"]).name)
+    return out
+
+
+def cmd_session_sweep(args):
+    """Move composed folders that no live (`dch --ls-json`) and no History (`dch --history --json`) session
+    holds to .archive/. Archives nothing when either list cannot be read; never deletes."""
+    live, history = dch_rows("--ls-json"), dch_rows("--history", "--json")
+    if live is None or history is None:
+        raise SystemExit("error: could not read dch's live sessions and History; archived nothing")
+    # QA v1090 n1: a dch answering [] (or a list without the caller) would move every live session's folder
+    me = os.environ.get("DCH_SESSION") or ""
+    if not live or (me and me not in held_names(live)):
+        raise SystemExit(f"error: dch's live list is empty or lacks this session ({me or 'no DCH_SESSION'}); archived nothing")
+    held = held_names(live) | held_names(history)
+    kept, retired = [], []
+    for d in sorted(SESSIONS.iterdir()) if SESSIONS.is_dir() else ():
+        st = os.lstat(d)
+        if d.name.startswith(".") or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            continue
+        try:
+            m = json.loads((d / ".layers.json").read_text())
+        except (OSError, ValueError):
+            m = {}
+        names = {d.name} | {v for v in (m.get("session"), m.get("dch")) if isinstance(v, str)}
+        (kept if names & held else retired).append(d)
+    moved = []
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for d in retired:
+        to = SESSIONS / ".archive" / f"{d.name}@{stamp}"  # .archive/<name>/ already holds the folder's orphans
+        n = 1
+        while to.exists():
+            n += 1
+            to = SESSIONS / ".archive" / f"{d.name}@{stamp}-{n}"
+        if not args.dry_run:
+            to.parent.mkdir(parents=True, exist_ok=True)
+            d.rename(to)
+        moved.append({"folder": str(d), "to": str(to)})
+    todo.emit({"dry_run": args.dry_run, "would_move" if args.dry_run else "moved": moved,
+               "kept": [d.name for d in kept]})
 
 
 def parser():
@@ -491,6 +709,15 @@ def parser():
     q.add_argument("--dch", help="the dch session name (DCH_SESSION) rows were written under")
     q.add_argument("--cwd", required=True, help="absolute start directory: picks the repo slug")
     q.set_defaults(func=cmd_session_dir)
+
+    q = sub.add_parser("classify", help="review list of operator-scope candidates (reads only, never promotes)")
+    q.add_argument("candidates", help="TSV: match, slug, name, type, description")
+    q.add_argument("--out", help="write the markdown here (default stdout)")
+    q.set_defaults(func=cmd_classify)
+
+    q = sub.add_parser("session-sweep", help="archive composed folders no live or History dch session holds")
+    q.add_argument("--dry-run", action="store_true", help="list what would move, move nothing")
+    q.set_defaults(func=cmd_session_sweep)
 
     q = sub.add_parser("get")
     q.add_argument("slug")

@@ -71,6 +71,9 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   written. `--recommend` alone writes only the `Recommendation:` line. On an existing question the block is appended
   after the new `--body` text, so the last block in the body is the current one; questions asked without these flags
   are unchanged. `todo.py rule <project> <qid> <text> [--expect-version <v>] [--actor <name>]` records a ruling.
+  `ask --session <name>` records the asking session (default `$DCH_SESSION`, else none) in the question's `session`
+  column; a re-ask keeps the first. `todo.py questions <project> [--status S] [--session <name>]` lists one session's
+  questions. Rows made before the column get the asker from `updated_by` when they have no ruling, else none.
   `todo.py stats (<project> | --all) [--since 7d|YYYY-MM-DD] [--by project|tier|actor] [--json] [--hud] [--spend <file>]`
   reports velocity over a window, read-only (exit 4 "no ledger at <path>" when the file is missing; nothing is
   created): closes, lead time (create to final DONE) and cycle time (first IN PROGRESS to final DONE), reopens,
@@ -101,6 +104,19 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   dch runs `session-dir` before each Claude launch when its config key `memory_dir_command` is set to
   `memory.py session-dir` (with the kit's bin path), and points Claude's `autoMemoryDirectory` at the printed
   folder; an empty line keeps Claude's default folder. The key is off until you set it.
+  Picking a scope: `session` for a lane's working notes (the default in a named session), `repo` for a fact about
+  the codebase, `operator` for a standing operator ruling beyond one repo, set only by `promote` after the operator
+  confirms it. `memory.py classify <candidates.tsv> [--out <file.md>]` reads candidate rows (tab-separated: match,
+  slug, name, type, description) and the memories' bodies from a read-only database connection, marks each
+  `yes`, `no` or `unsure` for "an operator ruling beyond its repo" by fixed rules (a ruling word such as operator,
+  never, always or without asking in the name or description, and none of the repo's own words: its folder names,
+  stack names, or lane-style names with a digit), groups rows from different repos whose name and description
+  share most words, and writes a markdown review list. It promotes nothing.
+  `memory.py session-sweep [--dry-run]` moves each folder under `~/.claude/memory-sessions/` that no live session
+  (`dch --ls-json`: name, alias, harness, memory_dir) and no History record (`dch --history --json`: name,
+  agent name) holds, by folder name or its `.layers.json` names, to `.archive/<name>@<UTC time>/`; it never deletes.
+  When either dch call fails or prints no JSON list, or the live list is empty or lacks the caller's `DCH_SESSION`, it moves nothing and exits 1. `--dry-run` prints what would move.
+  `DCH_BIN` names the dch program (default `dch` on PATH).
 - `monitors-tools`: three watchers in the kit's bin folder, made to run in the background and left alone. Each prints
   only state changes, so silence means nothing changed, and each says so when its backend is unreachable or its
   subject does not exist rather than going quiet. See Monitors below.
@@ -136,7 +152,12 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   LaunchAgent yourself.
   `spend-report.py [report] START [END]` is the spend review (see Spend review in README.md); its subcommands are
   `expiry`, `byproject`, `tokens`, `ctxsize`, `revive`, `points`, `accounts`, `fit`, `compact`, `supervisor`, `floor`,
-  `entries` (worker tokens and $ per ledger entry and tier as JSON, for `todo.py stats`; under the kit runner it writes `$KIT_STATE_DIR/spend/entries.json` unless `--out` names a file or `-`) and `selftest`, and `spend-report.py` alone prints them. Its modules live in `lib/spend/`. It reads transcripts from
+  `entries` (worker tokens and $ per ledger entry and tier as JSON, for `todo.py stats`; under the kit runner it writes `$KIT_STATE_DIR/spend/entries.json` unless `--out` names a file or `-`),
+  `stats [--group NAME=a,b ...] [--sessions a,b] [--since 7d|T] [--until T] --json [--out FILE]` (the stats modal's one
+  source, schema 1: `totals` over every session active in the window, `groups` in the order given with members and
+  totals, `sessions` by name, `ungrouped`, `unattributed` points and `capacity`; each account's measured weekly points
+  are split over sessions by list-price weight, accounts by label only; the caller passes group membership each
+  time; under the kit runner it keeps read transcript facts in `$KIT_STATE_DIR/spend/scan-cache`) and `selftest`, and `spend-report.py` alone prints them. Its modules live in `lib/spend/`. It reads transcripts from
   `$CLAUDE_CONFIG_DIR/projects` (else `~/.claude/projects`), Prosper's ccpool files from `$PROSPER_CCPOOL_DIR` (else
   `~/Library/Application Support/Prosper/agentpool` (`ccpool` before Prosper's rename)) and the ledger as `todo.py` finds it (`LEDGER_DB` wins), opened
   read-only; a missing ledger is reported, never created. `rules/daily-review-prompt.md` is a daily review prompt to
@@ -292,6 +313,7 @@ Copy `autologin.toml.example` from the same folder. Every email, address, sessio
 ```toml
 email = "you@example.com"            # the account to pick in Google's account chooser
 chrome_profile = "~/.local/share/prosper-agentkit/autologin/chrome-profile"
+# setup_url = "<the sign-in page autologin --setup opens: your identity provider's account chooser>"
 playwright_core = "~/tools/autologin-deps/node_modules/playwright-core"
 # backoff_minutes = 30   aws_bin = "~/bin/aws"   vault_bin = "vault"   state_dir = "..."
 
@@ -348,8 +370,8 @@ Commands:
 - `autologin --probe`: prints each target's state (`valid`, `renew`, `expired`, `network`, `unknown: ...`); changes
   nothing and ignores the hours.
 - `autologin --login [name]`: logs in now, skipping the probe and the backoff; still only inside the hours.
-- `autologin --setup`: one time, opens a visible Chrome on `chrome_profile`; sign in to your Google account there and
-  close the window. `--headed` shows the browser on any run, for debugging.
+- `autologin --setup`: one time, opens a visible Chrome on `chrome_profile` at `setup_url` (a blank tab without one);
+  sign in to your Google account there and close the window. `--headed` shows the browser on any run, for debugging.
 - `autologin-launchagent [--label <label>] [--interval <seconds>] [<plist-path>]`: prints the LaunchAgent plist (or
   writes it to a new file) that runs `autologin` every `interval` seconds (default 120) with absolute paths to `node`,
   the kit, the config and the state folder, logging to `autologin.log` in the state folder

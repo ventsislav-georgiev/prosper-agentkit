@@ -12,6 +12,14 @@ from cache import scan, ROOT
 from report import price
 
 
+def rewrite_usd(prev, t, tot, cw, cw1, cr, model):
+    """report.py's "main expiry": a full rewrite after over an hour idle (prev = (time, context) of the call before);
+    its cache-write list price, else None."""
+    if prev and tot >= 0.6 * prev[1] and prev[1] > 30000 and cr < 0.8 * min(prev[1], tot) and t - prev[0] > 3600:
+        return ((cw - cw1) * 1.25 + cw1 * 2) * price(model)[0] / 1e6
+    return None
+
+
 def main():
     S, E = (datetime.strptime(a, "%Y-%m-%d %H:%M").timestamp() for a in sys.argv[1:3])
     files = [p for p in glob.iglob(ROOT + "/**/*.jsonl", recursive=True) if os.path.getmtime(p) >= S - 3600]
@@ -27,9 +35,8 @@ def main():
             tot = i + cw + cr
             if sd:
                 continue
-            if (prev and S <= t < E and tot >= 0.6 * prev[1] and prev[1] > 30000
-                    and cr < 0.8 * min(prev[1], tot) and t - prev[0] > 3600):
-                cost = ((cw - cw1) * 1.25 + cw1 * 2) * price(model)[0] / 1e6
+            cost = rewrite_usd(prev, t, tot, cw, cw1, cr, model) if S <= t < E else None
+            if cost is not None:
                 by[path.split("/")[-2][-24:]].append((prev[0], t, cost, tot))
             prev = (t, tot)
     f = lambda x: datetime.fromtimestamp(x).strftime("%H:%M")

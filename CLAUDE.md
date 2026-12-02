@@ -143,8 +143,9 @@ reprioritised, and every one stays planned and pending until it is done.
 - Workers run without this file and without any project `CLAUDE.md` (`omitClaudeMd: true` in every
   `~/.claude/agents/worker-*.md`: about 6k tokens off every worker call). Their rules — ledger
   writes, deliverable file, handoff, shell, kill and background-job rules, worktrees, PR links — are
-  in the agent file, so the prompt does not restate them, and the worker reads the project's memory
-  index itself as its first step. A rule added here that a worker must follow goes into those agent
+  in the agent file, so the prompt does not restate them, and the worker reads the memory index
+  itself as its first step: the folder the prompt names as `MEMORY_DIR=<path>` (give it your session's
+  composed folder when you have one), else the project's. A rule added here that a worker must follow goes into those agent
   files too; a rule shared by all workers can go in `worker-rules.md` in the kit's config folder
   instead (the `worker-rules-hook` piece hands it to each subagent at start); anything specific to
   the entry goes in the prompt.
@@ -240,6 +241,11 @@ archived by the next export).
   MEMORY --body-file <file>`. One line per entry, `- [Title](file.md) — hook`, under 17 KB.
 - Read: `memory.py get <slug> <name>` (add `--raw` for the file as written) and `memory.py search
   '<text>' [--slug <slug>]` across names, descriptions and bodies.
+- Scope (`write --scope`): `session` for the lane's own working notes, the default inside a named
+  session; `repo` for a fact about this codebase; `operator` for a standing operator ruling that
+  applies beyond one repo, set only by `memory.py promote` after the operator confirms it.
+- Before a convention call a memory may already settle, run `memory.py search '<text>'`: the composed
+  index lists only what fits under its cap.
 - `memory.py export <dir>` regenerates a whole directory from the database, `--check` reports what
   would change and writes nothing. A file with no row is moved to `<slug>/memory-archive/`, never
   deleted — and neither is anything else: retiring a memory is `memory.py delete`, which archives

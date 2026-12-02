@@ -126,6 +126,7 @@ CREATE TABLE IF NOT EXISTS questions (
   answered_at TEXT,
   version INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
   updated_by TEXT NOT NULL,
+  session TEXT,                -- the asking session (--session or DCH_SESSION); NULL when unknown
   PRIMARY KEY (project, qid)
 );
 CREATE INDEX IF NOT EXISTS entries_status ON entries(project, status);
@@ -145,7 +146,26 @@ def connect(path=None):
     db.execute("PRAGMA busy_timeout=30000")
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA)
+    migrate(db)
     return db
+
+
+def migrate(db):
+    """Add questions.session to a table made before it, once. Idempotent; safe on a live DB."""
+    if "session" in {r["name"] for r in db.execute("PRAGMA table_info(questions)")}:
+        return
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if "session" not in {r["name"] for r in db.execute("PRAGMA table_info(questions)")}:  # a racing process
+            db.execute("ALTER TABLE questions ADD COLUMN session TEXT")
+            # Backfill: only `rule` writes a ruling and it overwrites updated_by, so a row with no ruling
+            # was last written by `ask`, whose actor is LEDGER_ACTOR or DCH_SESSION. The rest stay NULL.
+            db.execute("UPDATE questions SET session=updated_by WHERE ruling=''")
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
 
 
 def actor(args):
@@ -668,9 +688,10 @@ def cmd_ask(args):
     if row is None:
         if not args.title:
             raise SystemExit("error: --title is required when asking a new question")
+        session = args.session or os.environ.get("DCH_SESSION") or None
         db.execute(
-            "INSERT INTO questions(project,qid,title,body,status,asked_at,updated_by) VALUES(?,?,?,?,?,?,?)",
-            (args.project, args.qid, args.title, args.body or "", args.status or "OPEN", stamp, who))
+            "INSERT INTO questions(project,qid,title,body,status,asked_at,updated_by,session) VALUES(?,?,?,?,?,?,?,?)",
+            (args.project, args.qid, args.title, args.body or "", args.status or "OPEN", stamp, who, session))
         status = args.status or "OPEN"
         version = 1
     else:
@@ -717,8 +738,11 @@ def cmd_rule(args):
 
 def cmd_questions(args):
     db = connect()
-    sql = "SELECT project,qid,title,status,asked_at,answered_at FROM questions WHERE project=?"
+    sql = "SELECT project,qid,title,status,asked_at,answered_at,session FROM questions WHERE project=?"
     params = [args.project]
+    if args.session:
+        sql += " AND session=?"
+        params.append(args.session)
     if args.status:
         sql += " AND status=?"
         params.append(args.status)
@@ -1296,6 +1320,7 @@ def parser():
     q.add_argument("--option", action="append", default=[],
                    help="a choice (repeatable, at most 8): ends the body with an 'Options:' block")
     q.add_argument("--recommend", help="the recommended choice: text, or the number of an --option")
+    q.add_argument("--session", help="the asking session (default $DCH_SESSION); a re-ask keeps the first")
     q.add_argument("--expect-version", type=int)
     q.add_argument("--actor")
     q.set_defaults(func=cmd_ask)
@@ -1313,6 +1338,7 @@ def parser():
     q = sub.add_parser("questions")
     q.add_argument("project")
     q.add_argument("--status", choices=("OPEN", "ANSWERED", "DROPPED", "NOTE"))
+    q.add_argument("--session", help="only the questions this session asked")
     q.set_defaults(func=cmd_questions)
 
     q = sub.add_parser("stats", help="read-only velocity metrics: lead/cycle, iterations, review fail rate, parks, questions, PRs")

@@ -5,20 +5,25 @@ A worker is tied to an entry by exactly one `todo.py set-status <project> <id> .
 else by exactly one #id in its meta description (project from "[tier] <project> #<id>", else from the parent
 session's own todo.py calls naming that id, else the one project they all name); anything else is unattributed.
 """
-import argparse, glob, json, os, re, sqlite3, sys, tempfile, time
+import argparse, glob, hashlib, json, os, re, sqlite3, sys, tempfile, time
 from collections import defaultdict
 from datetime import datetime
 from functools import partial
 from multiprocessing import Pool
 
-from cache import scan, ROOT
-from report import ledger_uri, price
+from cache import add_call, compacted, ts, ROOT
+from expiry import rewrite_usd
+from report import cost, ledger_uri
 
 CLAIM = re.compile(r'todo\.py\s+set-status\s+([\w.-]+)\s+#?(\d+)\b([^"\n]*)')
 WORKER = re.compile(r'--worker\s+([\w.-]+/[\w.-]+)')
 REF = re.compile(r'todo\.py\s+[\w-]+\s+(\w[\w.-]*)\s+#?(\d+)\b')
 DESC = re.compile(r'#(\d{2,5})\b')
 LEAD = re.compile(r'^\s*\[([^\]]+)\]\s+([\w.-]+)\s+#(\d+)\b')
+CWD = re.compile(r'"cwd":"((?:[^"\\]|\\.)*)"')
+# a peer message that only thanks or agrees (the spend review's ack heuristic): short and opening with one of these
+PEER = re.compile(r'<cross-session-message\b[^>]*>\s*(.*?)\s*</cross-session-message>', re.S)
+ACK = re.compile(r'^(thanks|thank you|ack|acknowledged|agreed|got it|noted|understood|ok|okay|confirmed|great|perfect|sounds good)\b', re.I)
 
 
 def when(s):
@@ -35,26 +40,113 @@ def iso(t):
     return datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")
 
 
-def one(path, start, end):
-    """One transcript: its in-window calls, the claims (worker) or entry references (main) in its tool calls, its name."""
-    _, side, calls = scan(path)
+def waste(calls, start, end, side):
+    """For stats: in-window compaction gaps (s, main calls), cache-expiry rewrite $ (expiry.py's rule), peak context."""
+    gaps, exp, peak, prev = [], 0.0, 0, None
+    for mid, t, i, cw, cw1, cr, out, model, sd, tools in sorted(calls, key=lambda c: c[1]):
+        tot = i + cw + cr
+        if start <= t < end:
+            peak = max(peak, tot)
+        if sd and not side:
+            continue
+        if prev and start <= t < end:
+            if compacted(prev[1], tot):
+                gaps.append(t - prev[0])
+            exp += rewrite_usd(prev, t, tot, cw, cw1, cr, model) or 0
+        prev = (t, tot)
+    return {"compactions": gaps, "expiry_usd": exp, "peak": peak}
+
+
+def acks(line):
+    """The time of each ack-only peer message in one user line."""
+    try:
+        o = json.loads(line)
+    except ValueError:
+        return []
+    c = (o.get("message") or {}).get("content")
+    text = c if isinstance(c, str) else " ".join(x.get("text", "") for x in (c or []) if isinstance(x, dict))
+    return [ts(o.get("timestamp") or "") or 0] * sum(1 for b in PEER.findall(text) if len(b) < 300 and ACK.match(b))
+
+
+def fold(path, side, st, whole):
+    """Read the transcript from byte st["off"] on into st, the window-free facts one() needs: calls (cache.py's rows),
+    claims or references, names, the start folder and the times of ack-only peer messages. A last line not yet ended
+    is left for the next read unless whole (no cache: nothing reads on from here)."""
+    calls = st["calls"]
+    found = {tuple(x) for x in st["found"]}
+    with open(path, "rb") as f:
+        f.seek(st["off"])
+        for raw in f:
+            if not raw.endswith(b"\n") and not whole:
+                break
+            st["off"] += len(raw)
+            line = raw.decode(errors="replace")
+            add_call(calls, line, side)
+            if st["cwd"] is None and '"cwd":"' in line:
+                m = CWD.search(line)
+                try:
+                    st["cwd"] = m and json.loads('"' + m[1] + '"')
+                except ValueError:   # an odd escape: no start folder rather than a failed read (QA INFO 3 on 75c0d69)
+                    pass
+            if "cross-session-message" in line and '"type":"user"' in line:
+                st["acks"] += acks(line)
+            if '"tool_use"' in line:
+                if side:
+                    found |= {(m[1], m[2], (WORKER.search(m[3]) or [None, None])[1]) for m in CLAIM.finditer(line) if "--fork" in m[3]}
+                else:
+                    found |= {m.groups() for m in REF.finditer(line)}
+            elif line.startswith(('{"type":"custom-title"', '{"type":"agent-name"')):
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                st["name"][o["type"]] = o.get("customTitle") or o.get("agentName") or st["name"].get(o["type"])
+    st["found"] = sorted(found, key=str)
+
+
+def one(path, start, end, cache=None):
+    """One transcript: its in-window calls, the claims (worker) or entry references (main) in its tool calls, its name,
+    and for stats its start folder, waste and in-window ack-only peer messages. With a cache folder the facts read so
+    far are kept per transcript and only lines appended since are read (a transcript is append-only; another inode or
+    a shorter file is read again from the start)."""
+    side = "/subagents/" in path
+    try:
+        info = os.stat(path)
+    except OSError:
+        info = None
+    fresh = {"ino": info and info.st_ino, "off": 0, "calls": {}, "found": [], "name": {}, "cwd": None, "acks": []}
+    st, keep = fresh, None
+    if cache and info:
+        keep = os.path.join(cache, hashlib.sha256(path.encode()).hexdigest()[:32] + ".json")
+        try:
+            with open(keep) as f:
+                old = json.load(f)
+            if old.get("path") == path and old.get("ino") == info.st_ino and old.get("off", 1 << 62) <= info.st_size:
+                st = old
+                for row in st["calls"].values():
+                    row[8] = set(row[8])
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            st = fresh
+    off = st["off"]
+    try:
+        fold(path, side, st, keep is None)
+    except OSError:
+        pass
+    if keep and st["off"] != off:
+        try:
+            os.makedirs(cache, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=cache, prefix=".scan-")
+            with os.fdopen(fd, "w") as f:
+                json.dump({**st, "path": path}, f, default=list)
+            os.replace(tmp, keep)
+        except OSError:   # a cache that cannot be written only costs speed
+            pass   # shortcut: entries of transcripts gone or out of every window are never pruned; prune by age if it grows
+    calls = [(k, *v) for k, v in st["calls"].items()]
+    extra = waste(calls, start, end, side)
+    extra.update(cwd=st["cwd"], acks=sum(1 for t in st["acks"] if start <= t < end))
     calls = [c for c in calls if start <= c[1] < end]
-    found, name = set(), {}
-    if calls or not side:   # a main transcript is read even when idle: its workers may need its references
-        with open(path, errors="replace") as f:
-            for line in f:
-                if '"tool_use"' in line:
-                    if side:
-                        found |= {(m[1], m[2], (WORKER.search(m[3]) or [None, None])[1]) for m in CLAIM.finditer(line) if "--fork" in m[3]}
-                    else:
-                        found |= {m.groups() for m in REF.finditer(line)}
-                elif line.startswith(('{"type":"custom-title"', '{"type":"agent-name"')):
-                    try:
-                        o = json.loads(line)
-                    except ValueError:
-                        continue
-                    name[o["type"]] = o.get("customTitle") or o.get("agentName") or name.get(o["type"])
-    return path, side, calls, found, name.get("custom-title") or name.get("agent-name")
+    found = {tuple(x) for x in st["found"]}
+    return path, side, calls, found, st["name"].get("custom-title") or st["name"].get("agent-name"), extra
 
 
 def tier_of(claim_tier, meta):
@@ -109,30 +201,31 @@ def attribute(found, meta, parent_refs, known=None):
     return p, i, tier_of(None, meta), "description"
 
 
-def build(start, end):
+def collect(start, end, cache=None):
+    """Every transcript touched in the window: {main path: (name, $, references, extra)} and the workers with
+    in-window spend as (path, parent path, meta, attribution or None, tokens, $, extra)."""
     files = sorted(p for p in glob.iglob(ROOT + "/**/*.jsonl", recursive=True) if os.path.getmtime(p) >= start - 3600)
     files += sorted({os.path.dirname(os.path.dirname(p)) + ".jsonl" for p in files if "/subagents/" in p} - set(files))
     files = [p for p in files if os.path.isfile(p)]
     with Pool(8) as pool:
-        data = pool.map(partial(one, start=start, end=end), files, chunksize=4)
+        data = pool.map(partial(one, start=start, end=end, cache=cache), files, chunksize=4)
     seen, mains, workers = set(), {}, []
-    for path, side, calls, found, name in data:
+    for path, side, calls, found, name, extra in data:
         tok, usd = [0] * 5, 0.0
         for mid, t, i, cw, cw1, cr, out, model, sd, tools in calls:
             if mid in seen:   # a resumed or forked session repeats earlier calls
                 continue
             seen.add(mid)
-            pi, po, pr = price(model)
-            usd += (((cw - cw1) * 1.25 + cw1 * 2 + i) * pi + cr * pr + out * po) / 1e6
+            usd += cost(model, i, cw, cw1, cr, out)
             for k, v in enumerate((i, cw - cw1, cw1, cr, out)):
                 tok[k] += v
         if side:
-            workers.append((path, found, tok, usd))
+            workers.append((path, found, tok, usd, extra))
         else:
-            mains[path] = (name or os.path.basename(path)[:-6], usd, found)
+            mains[path] = (name or os.path.basename(path)[:-6], usd, found, extra)
     known = ledger_ids()
-    entries, unatt, split = {}, [0, 0.0], defaultdict(lambda: defaultdict(float))
-    for path, found, tok, usd in workers:
+    out = []
+    for path, found, tok, usd, extra in workers:
         if not usd:
             continue
         try:
@@ -141,7 +234,14 @@ def build(start, end):
         except (OSError, ValueError):
             meta = {}
         parent = os.path.dirname(os.path.dirname(path)) + ".jsonl"
-        a = attribute(found, meta, mains.get(parent, (None, 0, set()))[2], known)
+        out.append((path, parent, meta, attribute(found, meta, mains.get(parent, (None, 0, set()))[2], known), tok, usd, extra))
+    return mains, out
+
+
+def build(start, end):
+    mains, workers = collect(start, end)
+    entries, unatt, split = {}, [0, 0.0], defaultdict(lambda: defaultdict(float))
+    for path, parent, meta, a, tok, usd, extra in workers:
         if not a:
             unatt[0] += 1
             unatt[1] += usd
@@ -156,7 +256,7 @@ def build(start, end):
             e["source"] = "claim"
         split[parent][a[:2]] += usd
     sup = []
-    for path, (name, usd, _) in mains.items():
+    for path, (name, usd, _, _) in mains.items():
         w = split.get(path, {})
         tot = sum(w.values())
         if usd or w:
@@ -180,13 +280,17 @@ def main():
     a = ap.parse_args()
     state = os.environ.get("KIT_STATE_DIR")
     out = a.out or (os.path.join(state, "spend", "entries.json") if state else "-")
-    text = json.dumps(build(a.since, a.until or time.time()), indent=1) + "\n"
+    write(json.dumps(build(a.since, a.until or time.time()), indent=1) + "\n", out, ".entries-")
+
+
+def write(text, out, prefix):
+    """text to stdout (out "-") or atomically to the file out, its folder made."""
     if out == "-":
         sys.stdout.write(text)
         return
     d = os.path.dirname(os.path.abspath(out))
     os.makedirs(d, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=d, prefix=".entries-")
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=prefix)
     try:
         with os.fdopen(fd, "w") as f:
             f.write(text)

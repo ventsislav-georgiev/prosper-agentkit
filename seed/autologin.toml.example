@@ -4,6 +4,7 @@
 
 email = "you@example.com"                 # the Google account to pick in the account chooser
 chrome_profile = "~/.local/share/prosper-agentkit/autologin/chrome-profile"   # dedicated, sign in once with --setup
+# setup_url = "<the page autologin --setup opens: your identity provider's account chooser>"
 playwright_core = "~/tools/autologin-deps/node_modules/playwright-core"       # an installed playwright-core folder
 # backoff_minutes = 30                    # after a failed login, wait this long before the next try
 # aws_bin = "~/bin/aws"                   # default: $KIT_BIN/aws, the prodguard copy
