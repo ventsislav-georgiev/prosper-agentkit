@@ -86,7 +86,7 @@ const CI = { SUCCESS: 'pass', FAILURE: 'fail', ERROR: 'fail', PENDING: 'pending'
 const REVIEW = { APPROVED: 'approved', CHANGES_REQUESTED: 'changes_requested', REVIEW_REQUIRED: 'required' };
 const CI_VALUES = new Set(Object.values(CI)), REVIEW_VALUES = new Set(Object.values(REVIEW));
 const COUNTS = ['threads', 'threads_total', 'approvals', 'comments']; // non-negative integers, absent when unknown
-const LOGIN = /^[A-Za-z0-9-]{1,39}$/; // GitHub's login charset and length
+const LOGIN = /^(?=[A-Za-z0-9-]{1,39}(\[bot\])?$)[A-Za-z0-9]+(-[A-Za-z0-9]+)*(\[bot\])?$/; // GitHub login: 1-39 alphanumerics, single inner hyphens; an App adds [bot]
 const MAX_APPROVERS = 20;
 function statusOf(pr) {
   const o = {};
