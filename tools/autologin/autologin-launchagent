@@ -1,0 +1,67 @@
+#!/bin/sh
+# autologin-launchagent [--label <label>] [--interval <seconds>] [<plist-path>]
+# Writes the LaunchAgent plist that runs autologin every <interval> seconds (default 120), to <plist-path>, or prints
+# it when no path is given. It does not load it: put it in ~/Library/LaunchAgents and run
+# `launchctl bootstrap gui/$(id -u) <plist-path>` yourself. It refuses to overwrite an existing file.
+# The plist names absolute paths (node, this kit, the config and state folders) because launchd gives a job almost no
+# PATH; run it again after moving the kit or node.
+set -u
+label=prosper-agentkit.autologin
+interval=120
+out=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --label) label=${2:?}; shift 2 ;;
+    --interval) interval=${2:?}; shift 2 ;;
+    -*) echo "usage: autologin-launchagent [--label <label>] [--interval <seconds>] [<plist-path>]" >&2; exit 2 ;;
+    *) out=$1; shift ;;
+  esac
+done
+case $interval in ''|*[!0-9]*) echo "autologin-launchagent: --interval takes whole seconds" >&2; exit 2 ;; esac
+[ "$interval" -ge 60 ] || { echo "autologin-launchagent: --interval is at least 60 seconds" >&2; exit 2; }
+case $label in ''|*[!A-Za-z0-9._-]*) echo "autologin-launchagent: the label takes letters, digits, . _ -" >&2; exit 2 ;; esac
+[ -z "$out" ] || [ ! -e "$out" ] || { echo "autologin-launchagent: $out already exists" >&2; exit 2; }
+
+here=$(cd "$(dirname "$0")" && pwd)
+node=$(command -v node) || { echo "autologin-launchagent: node is not on PATH" >&2; exit 2; }
+kit_bin=${KIT_BIN:-}
+config=${KIT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/prosper-agentkit}
+state=${KIT_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/prosper-agentkit}/autologin
+# node's folder first (the aws and vault CLIs may be node or brew installs), then the usual system folders
+path="$(dirname "$node"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+# XML-escape a value
+x() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+plist() {
+  cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$(x "$label")</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$(x "$node")</string>
+    <string>$(x "$here/autologin")</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>$(x "$path")</string>
+$([ -n "$kit_bin" ] && printf '    <key>KIT_BIN</key><string>%s</string>\n' "$(x "$kit_bin")")
+    <key>KIT_CONFIG</key><string>$(x "$config")</string>
+    <key>KIT_STATE_DIR</key><string>$(x "${state%/autologin}")</string>
+  </dict>
+  <key>StartInterval</key><integer>$interval</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>$(x "$state/autologin.log")</string>
+  <key>StandardErrorPath</key><string>$(x "$state/autologin.log")</string>
+</dict>
+</plist>
+EOF
+}
+
+if [ -z "$out" ]; then plist; exit 0; fi
+mkdir -p "$state" || exit 2
+plist > "$out" || exit 2
+echo "autologin-launchagent: wrote $out"

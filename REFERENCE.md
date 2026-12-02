@@ -81,6 +81,26 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   for the same entry; estimated numbers carry `estimated` counts in `--json` (schema 1) and a `~` in text. `--hud`
   prints one line; `--spend` merges a spend-report entries file (default `$KIT_STATE_DIR/spend/entries.json`
   when present, else `spend: null`).
+  Each memory has a scope: `operator` (a ruling for every project), `repo` (its project's folder, the default and
+  what every memory written before scopes became) or `session` (one named session's lane, with the writer's
+  `DCH_SESSION` in its `session` column). `memory.py write ... --scope operator|repo|session` sets it; without
+  `--scope` a new memory is `session` when `DCH_SESSION` is set and `repo` otherwise, and a rewrite keeps the
+  memory's scope and session. `memory.py promote <slug> <name> --scope operator|repo|session` changes one memory's
+  scope and prints the old and new one. A slug that starts with `-` (Claude Code's folder names do) goes after `--`.
+  `memory.py session-dir --session <claude-name> [--dch <dch-name>] --cwd <abs dir>` composes
+  `~/.claude/memory-sessions/<claude-name>/` and prints its path: every operator memory of every project, the
+  start folder's project memories (the slug is Claude Code's folder name for `--cwd`) and the session's own
+  memories (`session` equal to either name), each as a file, plus a `MEMORY.md` index under 17,000 bytes listing
+  operator memories, then the session's, then the project's latest-updated first until the cap (no use counts are
+  recorded). When two memories share a name, the start folder's project keeps the bare file name and the other
+  gets `~<8 hex of sha1(its slug)>`. A file there that no memory backs moves to
+  `~/.claude/memory-sessions/.archive/<claude-name>/`. A name with `/`, `..`, a leading `.`, a control character or
+  over 100 characters, a relative `--cwd`, or any error prints an empty line (exit 1); it gives up after 4 seconds.
+  `memory.py export --session <claude-name> --repo <slug> [--dch <dch-name>]` composes the same folder and prints
+  JSON. A `write`, `promote` or `delete` with `DCH_SESSION` set recomposes the folders that session already has.
+  dch runs `session-dir` before each Claude launch when its config key `memory_dir_command` is set to
+  `memory.py session-dir` (with the kit's bin path), and points Claude's `autoMemoryDirectory` at the printed
+  folder; an empty line keeps Claude's default folder. The key is off until you set it.
 - `monitors-tools`: three watchers in the kit's bin folder, made to run in the background and left alone. Each prints
   only state changes, so silence means nothing changed, and each says so when its backend is unreachable or its
   subject does not exist rather than going quiet. See Monitors below.
@@ -110,6 +130,10 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   no usage. `usage-audit.py [days] [--root DIR]` reads the transcripts changed in the last `days` (default 14) under
   `--root`, else `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`, and prints built-in tool calls, MCP calls
   per server and per project folder, and Skill calls. It reads only and skips lines that are not JSON.
+- `autologin-tools`: `autologin` and `autologin-launchagent` in the kit's bin folder. `autologin` keeps AWS SSO and
+  Vault OIDC logins alive without a person, only inside the hours `autologin.toml` approves (see Autologin below);
+  `autologin-launchagent` writes the LaunchAgent that runs it. Nothing runs until you write the config and load the
+  LaunchAgent yourself.
   `spend-report.py [report] START [END]` is the spend review (see Spend review in README.md); its subcommands are
   `expiry`, `byproject`, `tokens`, `ctxsize`, `revive`, `points`, `accounts`, `fit`, `compact`, `supervisor`, `floor`,
   `entries` (worker tokens and $ per ledger entry and tier as JSON, for `todo.py stats`; under the kit runner it writes `$KIT_STATE_DIR/spend/entries.json` unless `--out` names a file or `-`) and `selftest`, and `spend-report.py` alone prints them. Its modules live in `lib/spend/`. It reads transcripts from
@@ -127,9 +151,9 @@ piece: you can switch any piece off on the install sheet and keep the rest.
 - `prs-hook`: a `PostToolUse` hook for `Bash` that feeds `dch-bridge`. When a `gh pr create` command
   finishes, each pull request URL (https, any host, then owner, repo, `pull` and the number) it printed is added to the
   session's list; anything else adds nothing. It never blocks and prints nothing. Needs `dch-bridge`. A session with no kit PR state takes its list once from the pre-kit HUD file (`~/.claude/hud/prs-<session>.json`) and never changes that file.
-- `guard-examples`: copies `removeguard.conf.example`, `prodguard.conf.example` and
+- `guard-examples`: copies `removeguard.conf.example`, `prodguard.conf.example`, `autologin.toml.example` and
   `settings-recommended.example.json` into the kit's config folder once. They are examples only: the guards read
-  `removeguard.conf` and `prodguard.conf`, never the examples, and nothing reads the settings example (see
+  `removeguard.conf` and `prodguard.conf` (and `autologin` reads `autologin.toml`), never the examples, and nothing reads the settings example (see
   Recommended settings below).
 - `workers`: installs eight agent files into `~/.claude/agents/`: `worker-haiku.md` (read-only), `worker-sonnet-low.md`,
   `worker-sonnet-medium.md` and `worker-opus-low.md`, `-medium`, `-high`, `-xhigh` and `-max`. Each is the
@@ -208,6 +232,8 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   (without them it is a stub that opens an install prompt), else `python3 -I` on PATH. A pyenv, asdf or conda shim
   on PATH adds about 0.3 s to every start, so the hooks skip it when they can.
 - For `dch-bridge`: `node` on PATH.
+- For `autologin`: `node`, an installed `playwright-core` folder (named in the config), Google Chrome, and the
+  `aws` and `vault` CLIs of its targets.
 - For the monitors: `gh` signed in, `jq` and `curl` (`pr-watch.sh`, `gh-run-watch.sh`) and `kubectl`
   (`k8s-deploy-watch.sh`).
 
@@ -248,10 +274,90 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
 - Run your own script before or after any hook or tool: put an executable file named `<name>.pre` or `<name>.post` in
   `~/.config/prosper-agentkit/hooks/`. `<name>` is the piece id for a hook or the status line (`killguard-hook`,
   `removeguard-hook`, `prodguard-hook`, `compactguard-hook`, `worker-rules-hook`, `prs-hook`, `dch-bridge`) and the command name for a tool (`safekill`,
-  `saferm`, `gcloud`, `aws`, `kubectl`, `terraform`, `tofu`, `todo.py`, `memory.py`, `pr-watch.sh`, `gh-run-watch.sh`, `k8s-deploy-watch.sh`, `slack-say.py`, `ctxprobe.sh`, `usage-audit.py`, `spend-report.py`). A `.pre`
+  `saferm`, `gcloud`, `aws`, `kubectl`, `terraform`, `tofu`, `todo.py`, `memory.py`, `pr-watch.sh`, `gh-run-watch.sh`, `k8s-deploy-watch.sh`, `slack-say.py`, `ctxprobe.sh`, `usage-audit.py`, `spend-report.py`, `autologin`,
+  `autologin-launchagent`). A `.pre`
   that exits non-zero stops the run (exit 2 blocks the tool call for a hook); a `.post` sees
   `KIT_STATUS` and cannot change the output. Prosper runs only a regular file you own that is not group- or
   world-writable.
+
+### Autologin
+
+`autologin` (the `autologin-tools` piece) keeps CLI logins alive so agents and scripts do not stop on an expired
+session: AWS SSO sessions and Vault OIDC tokens. It runs only inside the hours you approve and refuses to run when
+the config has no `[hours]` section, so there is no always-on mode.
+
+Config: `autologin.toml` in the kit's config folder (`~/.config/prosper-agentkit/`; `--config <file>` for another).
+Copy `autologin.toml.example` from the same folder. Every email, address, session and profile lives only in your copy:
+
+```toml
+email = "you@example.com"            # the account to pick in Google's account chooser
+chrome_profile = "~/.local/share/prosper-agentkit/autologin/chrome-profile"
+playwright_core = "~/tools/autologin-deps/node_modules/playwright-core"
+# backoff_minutes = 30   aws_bin = "~/bin/aws"   vault_bin = "vault"   state_dir = "..."
+
+[hours]
+time_zone = "Europe/Helsinki"           # an IANA zone: daylight saving moves the window with the local clock
+days = ["Mon", "Tue", "Wed", "Thu", "Fri"]
+start = "08:00"                      # inclusive
+end = "20:00"                        # exclusive
+
+[[targets]]
+name = "aws"
+kind = "aws-sso"
+sso_session = "example"              # an [sso-session] in ~/.aws/config
+probe_profile = "staging-readonly"   # any profile of that session
+
+[[targets]]
+name = "vault-staging"
+kind = "vault-oidc"
+address = "https://example.com:8200"
+# role = "developer"   mount = "oidc"   renew_below_minutes = 60   config_path = "~/.vault-staging.hcl"
+```
+
+The file is a TOML subset: strings, whole numbers, booleans, one-line string arrays, `[hours]` and `[[targets]]`.
+Anything else is refused with its line number.
+
+Each run (a tick) walks the targets in file order, one at a time (Vault's OIDC callback port 8250 and the Chrome
+profile are shared, so nothing runs in parallel):
+
+- `aws-sso`: `aws sts get-caller-identity --profile <probe_profile>` with an empty role-credential cache (a probe home
+  that links your `~/.aws/config` and `~/.aws/sso`), so the call has to go through the SSO token. When the token is
+  dead it runs `aws sso login --sso-session <sso_session> --no-browser`. Both run through the prodguard copy:
+  `$KIT_BIN/aws`, else `tools/prodguard/aws` in the kit, unless `aws_bin` names another.
+- `vault-oidc`: `vault status` (no token needed) and `vault token lookup` with `VAULT_ADDR=<address>`. A token whose
+  ttl is under `renew_below_minutes` (default 60) is renewed with `vault token renew`; a dead one gets
+  `vault login -method=oidc -no-print [-path=<mount>] skip_browser=true [role=<role>]`. A 403 from the gateway in
+  front of Vault (VPN off), or any connection error, counts as the network: no login, the next tick probes again.
+  Only Vault's own "permission denied" on the lookup, after `vault status` got through, counts as a dead token.
+  `config_path` sets `VAULT_CONFIG_PATH` for that target; with Vault's default token helper every target shares
+  `~/.vault-token`, so several Vault addresses need a token helper that keys tokens by address.
+- The login URL the CLI prints goes to the browser step: a headless Chrome on `chrome_profile`, driven through the
+  `playwright-core` folder you name (the kit installs no packages; `npm install playwright-core` in a folder of your
+  choice). It clicks only the configured account in Google's account chooser and a consent button (Allow, Allow
+  access, Confirm and continue, Continue). It never types: when Google asks for a password or "Verify it's you", it
+  sends a notification, pauses every login for the backoff, and stops the tick. Google's transient error page is
+  tried up to 3 times, 30 s apart. After a failed login that target waits `backoff_minutes` (default 30).
+- No token is printed, logged or written by autologin: CLI output is parsed and dropped, `vault login` runs with
+  `-no-print`, and every logged line is scrubbed of Vault tokens, AWS keys and JWTs. The CLIs store their own
+  tokens where they always do.
+
+Commands:
+
+- `autologin`: one tick (what the LaunchAgent runs). It prints only actions and probe-state changes, each with a UTC
+  timestamp. Exit 0 when done or outside the hours, 1 when a login failed, 2 when it refused (bad config or arguments).
+- `autologin --probe`: prints each target's state (`valid`, `renew`, `expired`, `network`, `unknown: ...`); changes
+  nothing and ignores the hours.
+- `autologin --login [name]`: logs in now, skipping the probe and the backoff; still only inside the hours.
+- `autologin --setup`: one time, opens a visible Chrome on `chrome_profile`; sign in to your Google account there and
+  close the window. `--headed` shows the browser on any run, for debugging.
+- `autologin-launchagent [--label <label>] [--interval <seconds>] [<plist-path>]`: prints the LaunchAgent plist (or
+  writes it to a new file) that runs `autologin` every `interval` seconds (default 120) with absolute paths to `node`,
+  the kit, the config and the state folder, logging to `autologin.log` in the state folder
+  (`~/.local/share/prosper-agentkit/autologin/`). It installs nothing: copy the file to `~/Library/LaunchAgents/` and
+  run `launchctl bootstrap gui/$(id -u) <that file>` yourself. Run it again after moving the kit or `node`.
+
+The self-test is `node tests/autologin.test.mjs` in the kit's repository (fake `aws` and `vault`, a fake clock and
+browser driver; nothing real runs).
 
 ### Recommended settings
 

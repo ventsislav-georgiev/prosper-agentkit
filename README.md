@@ -271,6 +271,7 @@ Everything reads only.
 | `prosper-rules` | how to use `ProsperApp ctl` |
 | `mcpbridge-tools` | `mcpbridge`, a stdio MCP server that keeps a remote MCP server's calls alive across network switches |
 | `spend-tools` | `ctxprobe.sh` and `usage-audit.py`, to measure a session's starting tokens and find what you never use; `spend-report.py`, the spend review over your transcripts, Prosper's ccpool files and the ledger |
+| `autologin-tools` | `autologin`, which keeps AWS SSO and Vault OIDC logins alive inside the hours your config approves, and `autologin-launchagent`, which writes its LaunchAgent |
 
 Each piece is described in full in [REFERENCE.md](REFERENCE.md#what-it-changes).
 
@@ -282,6 +283,7 @@ Each piece is described in full in [REFERENCE.md](REFERENCE.md#what-it-changes).
     shim), and `python3` on PATH otherwise.
 - **dch bridge:** `node`.
 - **Monitors:** `gh` signed in, `jq` and `curl`, and `kubectl` for `k8s-deploy-watch.sh`.
+- **Autologin:** `node`, an installed `playwright-core` folder, Google Chrome, and the `aws` and `vault` CLIs it logs in.
 
 ## Customise
 

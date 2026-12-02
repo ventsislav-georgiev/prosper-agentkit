@@ -1,0 +1,111 @@
+#!/usr/bin/env node
+// autologin: keeps CLI logins (AWS SSO, Vault OIDC) alive without a person, only inside the hours your config approves.
+// A LaunchAgent runs it every few minutes (autologin-launchagent writes one). Config: autologin.toml in the kit's
+// config folder (KIT_CONFIG, else ~/.config/prosper-agentkit); see REFERENCE.md, Autologin.
+//
+//   autologin                  one tick: probe every target, renew or log in what needs it (hours-gated)
+//   autologin --probe          print each target's probe state; changes nothing, ignores the hours
+//   autologin --login [name]   log in now, skipping the probe and the failure backoff (still hours-gated)
+//   autologin --setup          one-time: a visible Chrome on the dedicated profile; sign in to Google there, close it
+//   --config <file>            another config file;  --headed  show the browser (debugging)
+// Exit 0: done or outside the hours. 1: a login failed. 2: bad config or arguments (it refuses to run).
+import { spawnSync } from 'node:child_process';
+import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { uptime } from 'node:os';
+import { join } from 'node:path';
+import { defaultConfigPath, loadConfig } from '../../lib/autologin/config.mjs';
+import { runOnce } from '../../lib/autologin/engine.mjs';
+import { playwrightDriver } from '../../lib/autologin/browser.mjs';
+
+const argv = process.argv.slice(2);
+const opts = {};
+let configPath = defaultConfigPath();
+let headed = false;
+let setup = false;
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i];
+  if (a === '--probe') opts.probeOnly = true;
+  else if (a === '--login') {
+    opts.force = true;
+    if (argv[i + 1] && !argv[i + 1].startsWith('-')) opts.only = argv[++i];
+  } else if (a === '--setup') setup = true;
+  else if (a === '--headed') headed = true;
+  else if (a === '--config' && argv[i + 1]) configPath = argv[++i];
+  else {
+    console.error(`autologin: unknown argument ${a}`);
+    process.exit(2);
+  }
+}
+
+const log = (msg) => console.log(`${new Date().toISOString()} ${msg}`);
+let cfg;
+try {
+  cfg = loadConfig(configPath);
+} catch (e) {
+  console.error(`autologin: refused: ${e.message}`);
+  process.exit(2);
+}
+// One run at a time: two runs would share the Chrome profile and the OIDC callback port and both fail (QA n1).
+// The lock holds the pid; a lock whose pid is gone is taken over. --probe changes nothing and needs no lock.
+const LOCK_MAX_MS = 60 * 60e3; // longer than a tick: 3 tries of 2 min plus 30 s per target, targets in series
+function takeLock(dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const f = join(dir, 'run.lock');
+  for (let i = 0; i < 2; i++) {
+    try {
+      const fd = openSync(f, 'wx', 0o600);
+      writeSync(fd, String(process.pid));
+      closeSync(fd);
+      process.on('exit', () => {
+        try {
+          unlinkSync(f);
+        } catch {}
+      });
+      return true;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
+    let pid = 0;
+    let mtime = 0;
+    try {
+      pid = +readFileSync(f, 'utf8') || 0;
+      mtime = statSync(f).mtimeMs;
+    } catch {}
+    // A lock from before this boot, or older than any tick runs (QA n1: a SIGKILL or a crash leaves it behind, and a
+    // reused pid would look alive forever), is stale whoever holds its pid now.
+    const fresh = mtime > Date.now() - uptime() * 1000 && mtime > Date.now() - LOCK_MAX_MS;
+    try {
+      if (pid && fresh) process.kill(pid, 0);
+      if (pid && fresh) return false; // alive
+    } catch (k) {
+      if (k.code === 'EPERM') return false;
+    }
+    try {
+      unlinkSync(f);
+    } catch {}
+  }
+  return false;
+}
+if (!opts.probeOnly && !takeLock(cfg.stateDir)) {
+  writeSync(1, 'autologin: already running\n'); // sync: process.exit drops a piped console.log on macOS
+  process.exit(0);
+}
+const driver = playwrightDriver(cfg, { headed, screenshot: join(cfg.stateDir, 'last-failure.png') });
+if (setup) {
+  await driver.setup();
+  process.exit(0);
+}
+const notify = (msg) =>
+  spawnSync('/usr/bin/osascript', ['-e', `display notification ${JSON.stringify(msg)} with title "autologin"`]);
+try {
+  const { ran, failures } = await runOnce(
+    cfg,
+    { env: process.env, now: () => new Date(), driver, notify, log, sleep: (ms) => new Promise((r) => setTimeout(r, ms)) },
+    opts,
+  );
+  if (!ran && opts.force) console.error('autologin: outside the approved hours; nothing done');
+  process.exitCode = failures ? 1 : 0;
+} catch (e) {
+  console.error(`autologin: ${e.message}`);
+  process.exitCode = 2;
+}

@@ -1,0 +1,37 @@
+# autologin.toml: copy to autologin.toml in the kit's config folder (~/.config/prosper-agentkit/) and edit.
+# autologin keeps CLI logins alive only inside [hours]; without that section it refuses to run.
+# Every value here is an example: put your own email, addresses, sessions and profiles in your copy.
+
+email = "you@example.com"                 # the Google account to pick in the account chooser
+chrome_profile = "~/.local/share/prosper-agentkit/autologin/chrome-profile"   # dedicated, sign in once with --setup
+playwright_core = "~/tools/autologin-deps/node_modules/playwright-core"       # an installed playwright-core folder
+# backoff_minutes = 30                    # after a failed login, wait this long before the next try
+# aws_bin = "~/bin/aws"                   # default: $KIT_BIN/aws, the prodguard copy
+# vault_bin = "vault"                     # default: vault on PATH
+# state_dir = "~/.local/share/prosper-agentkit/autologin"
+
+[hours]
+time_zone = "Europe/Helsinki"                # an IANA zone; daylight saving follows it
+days = ["Mon", "Tue", "Wed", "Thu", "Fri"]
+start = "08:00"                           # inclusive
+end = "20:00"                             # exclusive
+
+[[targets]]
+name = "aws"
+kind = "aws-sso"
+sso_session = "example"                   # [sso-session example] in ~/.aws/config
+probe_profile = "staging-readonly"        # any profile of that session; sts get-caller-identity is read-only
+
+[[targets]]
+name = "vault-staging"
+kind = "vault-oidc"
+address = "https://example.com:8200"
+# role = "developer"                      # the OIDC role, when the mount has no default role
+# mount = "oidc"                          # the auth mount path (default: oidc)
+# renew_below_minutes = 60                # renew the token when its ttl is under this
+# config_path = "~/.vault-staging.hcl"    # VAULT_CONFIG_PATH for this target (e.g. a token helper per address)
+
+[[targets]]
+name = "vault-production"
+kind = "vault-oidc"
+address = "https://example.org:8200"
