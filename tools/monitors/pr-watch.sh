@@ -6,7 +6,10 @@
 #        pr-watch.sh --audit [owner]
 #
 # Exits 0 once merged or closed, 3 when the author owes the next action (named on the last line): new review comments,
-# unresolved threads at the start, a draft, a merge conflict, CI red with a failed step or after the reruns are spent.
+# unresolved threads at the start, a draft, a merge conflict, CI red with a failed step or after the reruns are spent,
+# and, when green, a risk:medium PR with no Rollback heading. A green high-risk PR (label risk:high, or a file under a
+# migration(s)/, migrate/, prod/ or production/ folder) is never merged or armed: one "ask the operator:" line
+# names the checklist, merging stays off, and the watch goes on until the operator merges or closes it (exit 0).
 #
 # --audit lists your open PRs (under owner, or everywhere) that are draft, CHANGES_REQUESTED, hold unresolved threads,
 # are DIRTY or red, or have no live watcher (a running `pr-watch.sh <n> <owner/repo>` or `pr-watch.sh <url>`), one
@@ -397,13 +400,39 @@ merge_now() {
   fi
 }
 
+# Production-change discipline (rules/prod-change.md), read only when a merge is next, so a low-risk PR never notices
+# it. risk:high, or a file on a production path, is the operator's merge: ask once, turn merging off and keep watching,
+# so the PR keeps its live watcher (--audit) and the operator's merge still ends the watch with 0. risk:medium needs a
+# Rollback heading (up to 3 leading spaces, as Markdown allows). A failed read holds the merge for this poll.
+# shortcut: paths only (migration(s)/ incl. Flyway's db/migration, migrate/, prod/production folders), first 100 files; other triggers rely on the risk:high label.
+RISK_CHECKLIST="blast radius, tests per level, a flag or revert path, a '## Rollback' section (steps or the flag to turn off, and how to tell it worked), a backup and its restore step for what a revert cannot undo, what to watch after release and for how long"
+risk_clear() {
+  local r rollback hit labels why
+  r=$(gh pr view "$PR" "${R[@]}" --json labels,body,files -q '((.body // "")|test("(^|\n)[ ]{0,3}#+[ \t]*rollback";"i")|tostring),
+      ([(.files // [])[].path|select(test("(^|/)(migrations?|migrate)/|(^|/)(prod|production)([-_][^/]*)?/";"i"))][0] // "-"),
+      ([(.labels // [])[].name|ascii_downcase]|join(","))' 2>/dev/null) || return 1
+  { IFS= read -r rollback; IFS= read -r hit; IFS= read -r labels; } <<<"$r"
+  why="${labels:+labels $labels}"
+  [[ -n "$hit" && "$hit" != - ]] && why="touches $hit${why:+; $why}"
+  if [[ ",$labels," == *,risk:high,* || "$why" == touches* ]]; then
+    log "ask the operator: high risk ($why); this watch never merges or arms it. Ask with todo.py ask, the PR link and its checklist: $RISK_CHECKLIST. Merging is off; the watch goes on until the operator merges or closes it"
+    AUTOMERGE=0
+    return 1
+  fi
+  if [[ ",$labels," == *,risk:medium,* ]]; then
+    [[ "$rollback" == true ]] ||
+      owe "risk:medium with no '## Rollback' section in the PR body: add one (and a backup plan if a revert cannot undo it), then restart the watcher; with neither it is high risk and goes to the operator"
+    [[ $was_ready -eq 1 ]] || log "risk:medium: merging; keep a monitor armed through the rollout and watch what the PR names"
+  fi
+}
+
 # Merging is held to a stricter bar than announcing: never merge out from under a reviewer still on the request list.
 ready_step() {
   local hold="" unknown=""
   [[ "$draft_reviewers" == "false 0" ]] || hold="${draft_reviewers##false } reviewer(s) still requested"
   [[ "${_mss:-}" == UNKNOWN ]] && unknown=" (mergeStateStatus UNKNOWN — GitHub is still computing it)"
   if [[ "$AUTOMERGE" == 1 && -z "$hold" ]]; then
-    merge_now
+    risk_clear && merge_now
   elif [[ $was_ready -eq 0 ]]; then
     if [[ "$AUTOMERGE" == 1 ]]; then
       log "MERGEABLE but not merging: ${hold} — this watch never merges out from under a requested reviewer; merge by hand or drop the request${unknown}"

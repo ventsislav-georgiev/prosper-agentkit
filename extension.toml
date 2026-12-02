@@ -3,7 +3,7 @@ id          = "io.github.ventsislav-georgiev.prosper-agentkit"
 name        = "prosper-agentkit"
 title       = "Prosper Agent Kit"
 description = "Guard hooks, safe defaults and named workers for Claude Code."
-version     = "0.4.12"
+version     = "0.4.13"
 author      = "Ventsislav Georgiev"
 license     = "MIT"
 
@@ -126,6 +126,12 @@ timeout = 10
 id       = "lean-code-rules"
 kind     = "claude-md"
 source   = "rules/lean-code.md"
+position = "bottom"
+
+[[contributes.kit.pieces]]
+id       = "prod-change-rules"
+kind     = "claude-md"
+source   = "rules/prod-change.md"
 position = "bottom"
 
 [[contributes.kit.pieces]]

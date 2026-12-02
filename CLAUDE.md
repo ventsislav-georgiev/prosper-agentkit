@@ -29,6 +29,9 @@ REFERENCE.md lists every script.
 
 - `$KIT_BIN/pr-watch.sh <pr> [owner/repo] [local-repo-dir]`: a PR until MERGED/CLOSED; it reruns
   infrastructure failures itself, and exits 3 when the author owes the next action (named on its last line).
+  On a high-risk PR (label `risk:high`, or a migrations or prod path) it logs one `ask the operator:` line and keeps
+  watching with merging off until the operator merges or closes it: ask them (`todo.py ask`) with the checklist, and
+  never arm or merge it yourself. A `risk:medium` PR with no `## Rollback` heading exits 3.
   `pr-watch.sh --audit [owner]` lists your open PRs that owe an action or have no live watcher.
 - `$KIT_BIN/gh-run-watch.sh <run-id> [owner/repo]`: one GitHub Actions run to its end.
 - `$KIT_BIN/k8s-deploy-watch.sh <context> <namespace> <deployment>`: a Deployment's ready/desired count.
@@ -163,7 +166,10 @@ reprioritised, and every one stays planned and pending until it is done.
   critic’s pass: read the diff end to end, run the tests, check every report claim against
   evidence on disk (the report is a lead, never proof), and check against the entry’s
   done-condition plus what it should have delivered even unstated (tests, guards, scope quietly
-  narrowed). Judge a dead worker by its output file, not its stall message. Pass → close stands;
+  narrowed). A medium- or high-risk PR (by its label, or a `prod-change-rules` trigger) carries
+  that piece's checklist (`## Rollback`, a backup when a revert cannot undo it); missing is a fail.
+  No label and no trigger is low risk and owes nothing. Judge a dead worker by its output file, not
+  its stall message. Pass → close stands;
   record every gate verdict as `todo.py append <project> <id> '<findings>' --kind review --verdict pass|fail --expect-version <v>`:
   one review event per gate (QA or a second reviewer concurring is a round, not a second verdict);
   the tier defaults to the entry's last dispatch, give `--tier <model>/<effort>` when the review

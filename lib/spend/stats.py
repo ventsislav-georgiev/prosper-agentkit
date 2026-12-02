@@ -15,8 +15,24 @@ counts its finding lines (a line whose first word, after
 leading spaces and marks like "-", "*" or "**", is n<N> or f<N> in either case; INFO lines are no defect and h<N> holds
 already arrive as fail reviews); `count` = fail_reviews + qa_findings; `defects_per_100_usd_qa` (null when qa_spend is
 0). A project two groups reach counts in each; `totals.defects` at the top counts each event once over every session's
-project. Schema 2 keeps every schema 1
-field.
+project.
+
+Every `waste` object (totals, each group's and session's totals, `ungrouped_totals`, `unattributed`) holds counts and
+list-price dollars (report.py's cost): `compactions` {count, median_s, p90_s: the gaps before the in-window main calls
+where the context fell below 60% of a call over 100k just before it (cache.compacted); usd: the dollars of those calls,
+the first after each compaction, standing for the compaction since the summary request itself is not in the
+transcript}; `cache_expiry_rewrites_usd` (expiry.py's rule); `workers_over_200k` (workers whose in-window peak context
+was 200k tokens or more) and `workers_over_200k_usd` (the dollars of every in-window worker call whose own context
+was 200k or more); `ack_messages` (in-window peer messages that only thank or agree, entries.ACK) and
+`ack_messages_usd` (the dollars of the first main call at or after each one, a call counted once). Calls a resumed
+session repeats in two transcripts count in each. `ungrouped_totals` is the totals of the `ungrouped` sessions;
+`unattributed.waste` covers the workers whose main transcript is gone (so in no session): their past-200k count and
+dollars, the main-transcript fields 0.
+
+`capacity.projection` per account with a reading: {label, projected_points_at_reset, exhausts_at}. Linear: the points
+of the last reading before the window's end over the time since the current reset week began (the reset minus 7
+days), carried on to the reset; exhausts_at is the time that line crosses 100 (null when it does not before the
+reset). Both null when no reset ahead is known. The schema stays 1: keys are only ever added.
 """
 import argparse, json, math, os, re, sqlite3, sys, time
 from collections import defaultdict
@@ -153,7 +169,15 @@ def session(name, paths, mains, workers, pts, led, lab):
             "waste": {"compactions": [g for q in paths for g in mains[q][3]["compactions"]],
                       "cache_expiry_rewrites_usd": sum(mains[q][3]["expiry_usd"] for q in paths),
                       "workers_over_200k": sum(1 for w in mine if w[6]["peak"] >= 200000),   # report.py's >=200k
-                      "ack_messages": sum(mains[q][3]["acks"] for q in paths)}}
+                      "ack_messages": sum(mains[q][3]["acks"] for q in paths)} | waste_usd([mains[q][3] for q in paths], mine)}
+
+
+def waste_usd(main_facts, workers):
+    """The waste dollars of main transcripts' facts (entries.waste) and workers: compaction calls, worker calls at a
+    context of 200k or more, the calls answering ack-only messages."""
+    return {"compactions_usd": sum((m["compaction_usd"] for m in main_facts), 0.0),
+            "workers_over_200k_usd": sum((w[6]["over_200k_usd"] for w in workers), 0.0),
+            "ack_messages_usd": sum((m["ack_usd"] for m in main_facts), 0.0)}
 
 
 def total(ss):
@@ -169,8 +193,6 @@ def total(ss):
     out = [s["output"] for s in ss if s["output"]]
     pts_total = sum(p for _, _, p in pts)
     closed = len(set().union(*(o["entries_closed"] for o in out)))   # two sessions of one project: each entry once
-    g = sorted(x for s in ss for x in s["waste"]["compactions"])
-    q = lambda f: round(g[min(len(g) - 1, int(len(g) * f))], 1) if g else None
     return {"points": {"total": pts_total, "by_day": [{"day": k, "points": v} for k, v in sorted(day.items())],
                        "by_hour": [{"hour": k, "points": v} for k, v in sorted(hour.items())], "by_account": dict(sorted(acct.items()))},
             "spend_usd": {k: sum(s["spend_usd"][k] for s in ss) for k in ("main", "workers")},
@@ -178,13 +200,22 @@ def total(ss):
                        "points_per_closed_entry": pts_total / closed if closed else None} if out else
                       dict.fromkeys(("entries_closed", "prs_merged", "points_per_closed_entry")),
             "workers": tiers(w for s in ss for w in s["workers"]),
-            "waste": {"compactions": {"count": len(g), "median_s": q(0.5), "p90_s": q(0.9)},
-                      **{k: sum(s["waste"][k] for s in ss) for k in ("cache_expiry_rewrites_usd", "workers_over_200k", "ack_messages")}}}
+            "waste": waste_total([s["waste"] for s in ss])}
+
+
+def waste_total(ws):
+    """session() waste rows summed into the output's waste object."""
+    g = sorted(x for w in ws for x in w["compactions"])
+    q = lambda f: round(g[min(len(g) - 1, int(len(g) * f))], 1) if g else None
+    return {"compactions": {"count": len(g), "median_s": q(0.5), "p90_s": q(0.9), "usd": sum((w["compactions_usd"] for w in ws), 0.0)},
+            **{k: sum(w[k] for w in ws) for k in ("cache_expiry_rewrites_usd", "workers_over_200k", "ack_messages")},
+            **{k: sum((w[k] for w in ws), 0.0) for k in ("workers_over_200k_usd", "ack_messages_usd")}}
 
 
 def capacity(obs, end, lab, small):
-    """Accounts with a reading (a smaller plan's left out of account_weeks and week_points_used) and their resets."""
-    weeks, used, resets = 0, 0.0, []
+    """Accounts with a reading (a smaller plan's left out of account_weeks and week_points_used), their resets and the
+    linear projection of each one's current-week points to its reset (see the module docstring)."""
+    weeks, used, resets, proj = 0, 0.0, [], []
     for a, rs in sorted(obs.items(), key=lambda x: lab(x[0])):
         last = next((x for x in reversed(rs) if x[1] is not None and x[0] < end), None)
         if not last:
@@ -194,7 +225,12 @@ def capacity(obs, end, lab, small):
             weeks += 1
             used += last[1] * 100 if r is None or r > end else 0   # a passed reset leaves nothing used this week
         resets.append({"label": lab(a), "at": iso(r) if r else None})
-    return {"account_weeks": weeks, "week_points_used": used, "resets": resets}
+        # linear: the points at the last reading over the time since the week began, carried on to the reset
+        ws, pts = (r - 7 * 86400, last[1] * 100) if r and r > end else (None, None)
+        rate = pts / (last[0] - ws) if ws is not None and last[0] > ws else None
+        proj.append({"label": lab(a), "projected_points_at_reset": rate * (r - ws) if rate is not None else None,
+                     "exhausts_at": iso(ws + 100 / rate) if rate and rate * (r - ws) >= 100 else None})
+    return {"account_weeks": weeks, "week_points_used": used, "resets": resets, "projection": proj}
 
 
 def week_starts(obs, end):
@@ -250,13 +286,17 @@ def stats(groups, start, end, mains, workers, rows, led, known, small, defects=(
     r = {x: session(x, paths.get(x, []), mains, workers, got.get(x, []), led, lab) for x in sorted(active) + sorted(grouped - active)}
     defects = [(n, (led.get(p) or {}).get("alias_of") or p, *e) for n, p, *e in defects]   # an alias's events count for its project
     proj = lambda xs: {r[x]["ledger_project"] for x in xs} - {None}
+    orphans = [w for w in workers if w[1] not in mains]   # a worker whose main transcript is gone: in no session
+    lost = {"compactions": [], "cache_expiry_rewrites_usd": 0.0, "ack_messages": 0,
+            "workers_over_200k": sum(1 for w in orphans if w[6]["peak"] >= 200000)} | waste_usd([], orphans)
     return rounded({"schema": 1, "window": {"since": iso(start), "until": iso(end)},
                     "totals": {**total([r[x] for x in sorted(active)]),
                                "defects": defect_count(proj(r), proj(x for x in r if x.endswith("-qa")), defects)},
                     "groups": [{"name": g, "members": ms, "totals": total([r[x] for x in ms]),
                                 **qa_return(ms, r, week, defects)} for g, ms in groups],
                     "sessions": {x: {**{k: r[x][k] for k in ("name", "found", "ledger_project")}, **total([r[x]])} for x in r},
-                    "ungrouped": sorted(active - grouped), "unattributed": {"points": un},
+                    "ungrouped": sorted(active - grouped), "ungrouped_totals": total([r[x] for x in sorted(active - grouped)]),
+                    "unattributed": {"points": un, "waste": waste_total([lost])},
                     "capacity": capacity(obs, end, lab, small)})
 
 
@@ -274,7 +314,7 @@ def selftest():
                                "limits": {"seven_day": {"utilization": u, "reset": T + 1e5}}}
     rows = [row(0, "acct-a", "sa", .1), row(1, "acct-a", "sa", .1), row(2, "acct-a", "sb", .12), row(3, "acct-a", "zz", .13),
             row(4, "key-9", "sd", .5), row(5, "key-9", "sd", .51)]   # 2 points over sa, sb; 1 unowned; 1 to d
-    x = {"cwd": None, "compactions": [], "expiry_usd": 0.0, "peak": 0, "acks": 0}
+    x = {"cwd": None, "compactions": [], "expiry_usd": 0.0, "peak": 0, "acks": 0, "compaction_usd": 0.0, "over_200k_usd": 0.0, "ack_usd": 0.0}
     mains = {f"/p/s{n}.jsonl": (n, 1.0, set(), x) for n in "abcd"}
     d = stats([("g1", ["a", "b"]), ("g2", ["b", "c", "nobody"])], T, T + 9, mains, [], rows, {}, {"acct-a"}, set())
     s, g, pt = d["sessions"], d["groups"], lambda n: s[n]["points"]["total"]
@@ -283,7 +323,8 @@ def selftest():
     assert d["ungrouped"] == ["d"] and not s["nobody"]["found"] and s["nobody"]["output"]["entries_closed"] is None
     assert not re.search(r"@|key-9", json.dumps(d)) and "unlabeled-1" in s["d"]["points"]["by_account"], "labels only"
     o = lambda *ids: {"name": "", "points": [], "spend_usd": {"main": 0, "workers": 0}, "workers": [],
-                      "waste": {"compactions": [], "cache_expiry_rewrites_usd": 0, "workers_over_200k": 0, "ack_messages": 0},
+                      "waste": {"compactions": [], "cache_expiry_rewrites_usd": 0, "workers_over_200k": 0, "ack_messages": 0,
+                                "compactions_usd": 0, "workers_over_200k_usd": 0, "ack_messages_usd": 0},
                       "output": {"entries_closed": {("p", i) for i in ids}, "prs_merged": set()}}
     assert total([o("1", "2"), o("2", "3")])["output"]["entries_closed"] == 3, "an entry counts once across sessions"
     # QA return and week_points: a 30-day window holds an older reset week (3 points to a) and the current one (2 to a-qa, 1 to b)
@@ -318,6 +359,33 @@ def selftest():
     text = "pass 1\nn1 a\n - F2: b\n**f3** c\n\tN4 d\nINFO: e\nh1 hold\nnote n5\nf2x\n* \nn"
     assert len(FINDING.findall(text)) == 4, FINDING.findall(text)
     assert (z["qa_share"], z["qa_spend"], z["defects"]["count"]) == (0.0, 0, 0), "no ledger project: no share, no defects"
+    # waste dollars: a worker of a (peak 250k, $2 of it at 200k or more) and an orphan worker (parent gone, $3 past 200k)
+    wx = lambda peak, usd: {"peak": peak, "over_200k_usd": usd}
+    ws_ = [("/p/sa/subagents/w.jsonl", "/p/sa.jsonl", {}, None, [], 5.0, wx(250000, 2.0)),
+           ("/p/gone/subagents/w.jsonl", "/p/gone.jsonl", {}, None, [], 4.0, wx(300000, 3.0)),
+           ("/p/sb/subagents/w.jsonl", "/p/sb.jsonl", {}, None, [], 1.0, wx(9000, 0.0))]
+    mains = {"/p/sa.jsonl": ("a", 1.0, set(), {**x, "compactions": [40.0], "compaction_usd": 1.5, "acks": 2, "ack_usd": .25}),
+             "/p/sb.jsonl": ("b", 1.0, set(), x)}
+    w = stats([("g", ["a"])], T, T + 9, mains, ws_, [], {}, set(), set())
+    a, b = w["sessions"]["a"]["waste"], w["sessions"]["b"]["waste"]
+    assert (a["compactions"]["usd"], a["workers_over_200k"], a["workers_over_200k_usd"], a["ack_messages"], a["ack_messages_usd"]) == (
+        1.5, 1, 2.0, 2, .25), a
+    assert (b["compactions"], b["workers_over_200k_usd"], b["ack_messages_usd"]) == (
+        {"count": 0, "median_s": None, "p90_s": None, "usd": 0.0}, 0.0, 0.0), b
+    assert w["totals"]["waste"]["workers_over_200k_usd"] == 2.0 and w["groups"][0]["totals"]["waste"] == a, "orphans not in totals"
+    assert w["ungrouped"] == ["b"] and w["ungrouped_totals"]["waste"] == b and w["ungrouped_totals"]["spend_usd"]["workers"] == 1.0
+    u = w["unattributed"]["waste"]
+    assert (u["workers_over_200k"], u["workers_over_200k_usd"], u["compactions"]["count"], u["ack_messages_usd"]) == (1, 3.0, 0, 0.0), u
+    assert type(u["workers_over_200k"]) is int and type(u["compactions"]["count"]) is int and w["schema"] == 1
+    # projection: 2 days into the week at 40 points -> 140 at the reset, 100 reached 5 days in; 1 day in at 10 -> 70, never
+    R, D = T + 5 * 86400, 86400
+    lim = lambda acct, t, u, reset: {"t": t, "acct": acct, "conv": "s/", "usage": {}, "limits": {"seven_day": {"utilization": u, "reset": reset}}}
+    c = capacity(readings([lim("acct-a", R - 5 * D, .4, R), lim("acct-b", R - 5 * D, .1, R + D), lim("acct-c", T - D, .3, T - 1)]),
+                 R - 4 * D, lambda a: a, set())
+    pr = {p["label"]: p for p in c["projection"]}
+    assert abs(pr["acct-a"]["projected_points_at_reset"] - 140) < 1e-6 and pr["acct-a"]["exhausts_at"] == iso(R - 2 * D), pr
+    assert abs(pr["acct-b"]["projected_points_at_reset"] - 70) < 1e-6 and pr["acct-b"]["exhausts_at"] is None, pr
+    assert pr["acct-c"] == {"label": "acct-c", "projected_points_at_reset": None, "exhausts_at": None}, "reset passed: no week"
     print("stats: checks passed")
 
 

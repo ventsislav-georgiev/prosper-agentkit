@@ -40,21 +40,34 @@ def iso(t):
     return datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")
 
 
-def waste(calls, start, end, side):
-    """For stats: in-window compaction gaps (s, main calls), cache-expiry rewrite $ (expiry.py's rule), peak context."""
-    gaps, exp, peak, prev = [], 0.0, 0, None
-    for mid, t, i, cw, cw1, cr, out, model, sd, tools in sorted(calls, key=lambda c: c[1]):
+def waste(calls, start, end, side, acks=()):
+    """For stats: in-window compaction gaps (s, main calls) and the list-price $ of the calls they were seen on
+    (compaction_usd), cache-expiry rewrite $ (expiry.py's rule), peak context, the $ of in-window calls with a context
+    of 200k or more (over_200k_usd), and the $ of the first main call at or after each in-window ack time (and before end), a call
+    counted once however many acks it follows (ack_usd)."""
+    gaps, exp, peak, prev, comp, over, replies = [], 0.0, 0, None, 0.0, 0.0, set()
+    order = sorted(calls, key=lambda c: c[1])
+    for mid, t, i, cw, cw1, cr, out, model, sd, tools in order:
         tot = i + cw + cr
         if start <= t < end:
             peak = max(peak, tot)
+            over += cost(model, i, cw, cw1, cr, out) if tot >= 200000 else 0
         if sd and not side:
             continue
         if prev and start <= t < end:
             if compacted(prev[1], tot):
                 gaps.append(t - prev[0])
+                comp += cost(model, i, cw, cw1, cr, out)
             exp += rewrite_usd(prev, t, tot, cw, cw1, cr, model) or 0
         prev = (t, tot)
-    return {"compactions": gaps, "expiry_usd": exp, "peak": peak}
+    own = [c for c in order if side or not c[8]]
+    for a in acks:
+        if start <= a < end:
+            c = next((c for c in own if a <= c[1] < end), None)   # shortcut: linear scan; bisect if ack counts grow large
+            if c:
+                replies.add(c[0])
+    ack = sum(cost(c[7], *c[2:7]) for c in own if c[0] in replies)
+    return {"compactions": gaps, "expiry_usd": exp, "peak": peak, "compaction_usd": comp, "over_200k_usd": over, "ack_usd": ack}
 
 
 def acks(line):
@@ -142,7 +155,7 @@ def one(path, start, end, cache=None):
         except OSError:   # a cache that cannot be written only costs speed
             pass   # shortcut: entries of transcripts gone or out of every window are never pruned; prune by age if it grows
     calls = [(k, *v) for k, v in st["calls"].items()]
-    extra = waste(calls, start, end, side)
+    extra = waste(calls, start, end, side, st["acks"])
     extra.update(cwd=st["cwd"], acks=sum(1 for t in st["acks"] if start <= t < end))
     calls = [c for c in calls if start <= c[1] < end]
     found = {tuple(x) for x in st["found"]}

@@ -260,6 +260,7 @@ Everything reads only.
 | `workers`, `workers-rules` | the eight named worker agents, and the rules for picking one |
 | `worker-rules-hook` | a `SubagentStart` hook that hands your `worker-rules.md`, or the kit's lean-code rules, to every subagent |
 | `lean-code-rules` | the same lean-code rules for your own sessions |
+| `prod-change-rules` | a risk label, a rollback plan and a backup for medium- and high-risk changes that reach production (low risk needs nothing); `pr-watch.sh` never merges a high-risk PR and asks for the operator |
 | `ledger-tools` | `todo.py` and `memory.py` over one SQLite database |
 | `dch-bridge` | a silent status line that pushes the session's pull requests to dch |
 | `ledger.stats` command | Ledger Stats, a Prosper window over `todo.py stats --json`: KPI tiles, a trends chart, per-tier and per-project tables (needs System Access for the kit and `ledger-tools` on) |

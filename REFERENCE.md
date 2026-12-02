@@ -52,6 +52,11 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   that fully solves the task, reuse before new code, no unasked-for abstraction, a check for new logic, and a closing
   line on what was skipped. It is the same file the `worker-rules-hook` sends by default, so main sessions and workers
   get one text without a `local.md` import.
+- `prod-change-rules`: instruction text from `rules/prod-change.md` for a medium- or high-risk change that reaches
+  production through a merge (no risk label is low risk and needs nothing): a risk call at plan time (a label, `risk:medium` or `risk:high`; migrations, production infrastructure, auth
+  and money paths, data a revert cannot undo, cross-team contracts, and no rollback or backup plan are high), a
+  `## Rollback` section and the release checklist in the PR, a backup for what a revert cannot undo, and the person
+  merges a high-risk PR. `pr-watch.sh` enforces the label, the trigger paths and the rollback heading.
 - `ledger-tools`: the `todo.py` and `memory.py` commands in the kit's bin folder. `todo.py` keeps per-project work
   ledgers (entries, status lines, rounds, operator questions) in one SQLite database; every write takes
   `--expect-version` and refuses a stale one with exit 3, and needs a writer name (`--actor` or `LEDGER_ACTOR`).
@@ -160,7 +165,16 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   {`count`, `fail_reviews`, `qa_findings`} (window, by the members' ledger projects: each fail review on those projects'
   entries, plus the finding lines of rounds on a `-qa` member's project by any actor but `worker-*` or on any member's
   project by a `-qa` actor, a finding line being one whose first word is n<N> or f<N> in either case (INFO lines and h<N> holds not counted);
-  a project two groups reach counts in each, `totals.defects` counts each event once) and `defects_per_100_usd_qa` (null without QA spend), `sessions` by name, `ungrouped`, `unattributed` points and `capacity`; each account's measured weekly points
+  a project two groups reach counts in each, `totals.defects` counts each event once) and `defects_per_100_usd_qa` (null without QA spend), `sessions` by name, `ungrouped`, `ungrouped_totals` (the totals of those sessions), `unattributed` points and `capacity`;
+  every `waste` object (totals, groups, sessions, `ungrouped_totals`, `unattributed.waste`) holds counts and list-price
+  dollars: `compactions` {`count`, `median_s`, `p90_s`, `usd`: the dollars of the first main call after each compaction
+  (the context fell below 60% of a call over 100k), standing for the compaction}, `cache_expiry_rewrites_usd`,
+  `workers_over_200k` (workers whose peak context reached 200k) and `workers_over_200k_usd` (the dollars of every worker
+  call made at a context of 200k or more), `ack_messages` (peer messages that only thank or agree) and `ack_messages_usd`
+  (the dollars of the first main call after each one); `unattributed.waste` covers workers whose main transcript is
+  gone; `capacity.projection` is per account {`label`, `projected_points_at_reset`, `exhausts_at`}: the last reading's
+  points over the time since the current reset week began, carried on linearly to the reset, and when that line
+  crosses 100 (null if not before the reset; both null without a reset ahead); each account's measured weekly points
   are split over sessions by list-price weight, accounts by label only; the caller passes group membership each
   time; under the kit runner it keeps read transcript facts in `$KIT_STATE_DIR/spend/scan-cache`) and `selftest`, and `spend-report.py` alone prints them. Its modules live in `lib/spend/`. It reads transcripts from
   `$CLAUDE_CONFIG_DIR/projects` (else `~/.claude/projects`), Prosper's ccpool files from `$PROSPER_CCPOOL_DIR` (else
@@ -235,7 +249,13 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   head still BLOCKED (a missed thread). With `ai_reviewer` set it also exits 3 when the bot reviewed clean without
   approving (over its auto-approve size), refused the pull request as too large (`ai_bounce_marker`), or left a
   CHANGES_REQUESTED on an older head. A pending check waiting on a CODEOWNERS team is named once and watched on. A
-  newer watch of the same pull request stops the older one.
+  newer watch of the same pull request stops the older one. Before it merges it reads the labels, body and changed
+  files once: a `risk:high` label, or a changed file under a `migration` or `migrations`, `migrate`, `prod` or `production` folder
+  (Flyway's `db/migration` included), is never merged or armed: it logs one line starting `ask the operator:`
+  with the `prod-change-rules` checklist, turns merging off and keeps watching, so the person's merge or close ends
+  the watch with 0 and `--audit` sees a live watcher. A `risk:medium` label needs a `## Rollback` heading (up to three
+  leading spaces) in the body (exit 3 without it) and logs a reminder to watch the rollout. A pull request with
+  neither is merged as before, with no extra line. Only the first 100 changed files are read.
 - `pr-watch.sh --audit [owner]`: one line per open pull request you authored (under `owner`, or everywhere) that is a
   draft, has changes requested or unresolved threads, is in conflict or red, or has no live watcher (no running
   `pr-watch.sh <n> <owner/repo>` or `pr-watch.sh <url>`), with every reason; the last line is the count. Exits 0 when
