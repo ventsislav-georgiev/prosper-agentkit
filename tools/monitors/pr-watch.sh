@@ -345,10 +345,10 @@ stuck_report() {
 }
 
 # A repo with no required checks and no required reviews reports CLEAN the moment the PR opens, so CLEAN alone never
-# means ready — the check counts do.
+# means ready — the check counts do, and at least one check must be reported.
 mergeable_now() {
   [[ "$mss" == CLEAN || "${_mss:-}" == UNKNOWN ]] || return 1
-  [[ -z "$bad" && "${pending:-0}" == 0 && $no_checks -eq 0 ]] || return 1
+  [[ -z "$bad" && "${pending:-0}" == 0 && $no_checks -eq 0 && ${nchecks:-0} -gt 0 ]] || return 1
   case "$_rest" in CHANGES_REQUESTED | REVIEW_REQUIRED) return 1 ;; esac
   draft_reviewers=$(gh pr view "$PR" "${R[@]}" --json isDraft,reviewRequests \
     -q '(.isDraft|tostring)+" "+(.reviewRequests|length|tostring)' 2>/dev/null) || return 1
@@ -451,6 +451,10 @@ while true; do
   [[ "$checks" == *"no checks reported"* ]] && no_checks=1
   bad=$(jq -r '[.[]|select(.bucket=="fail")|.name]|join(",")' <<<"$checks" 2>/dev/null)
   pending=$(jq -r '[.[]|select(.bucket=="pending")]|length' <<<"$checks" 2>/dev/null)
+  # Checks actually reported, 0 on a failed query or an empty list. A PR seen in its first seconds has no checks
+  # attached yet and GitHub calls it CLEAN. Merging needs at least one reported check.
+  nchecks=$(jq -r 'length' <<<"$checks" 2>/dev/null || echo 0)
+  nchecks=${nchecks:-0}  # jq prints nothing and exits 0 on empty input
   # Queued JOBS, which is not the same set as pending checks.
   pending_jobs=$(jq -r '[.[]|select(.bucket=="pending")|select(.name|test("Required reviewers")|not)]|length' <<<"$checks" 2>/dev/null)
   reviewers_pending=$(jq -r '[.[]|select(.bucket=="pending")|select(.name|test("Required reviewers"))]|length' <<<"$checks" 2>/dev/null)

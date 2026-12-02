@@ -120,7 +120,7 @@ piece: you can switch any piece off on the install sheet and keep the rest.
 - `dch-bridge`: the kit's Claude Code to dch integration point, run with `node`. It is Claude Code's status line
   because that is the hook Claude Code calls on every update with the live session; it prints nothing, so no status
   row is drawn. Each run pushes the session's pull requests to dch (`dch --meta <DCH_SESSION> '{"prs":{"open_total":N,"checked":S,"open":[…],"merged":N}}'`,
-  at most 50 open ones, each `{url,repo,num,title}` plus, when known, `ci` (`pass`/`fail`/`pending`), `review` (`approved`/`changes_requested`/`required`), `threads` (unresolved review threads), `threads_total` (resolved and unresolved), `approvals` (latest reviews that approve), `comments` (conversation plus review comments; left out when the PR has more than 100 review threads), `draft`, `mergeable` (`conflict`) and `autoMerge`), at once when they change and again every 30 s, so a push dch missed or cleared is repaired. `checked` is the epoch seconds of the last time `gh` answered for every listed pull request (left out until the first such read); it moves about once a minute while the session is active, so it does not make each run push.
+  at most 50 open ones, each `{url,repo,num,title}` plus, when known, `ci` (`pass`/`fail`/`pending`), `review` (`approved`/`changes_requested`/`required`), `threads` (unresolved review threads), `threads_total` (resolved and unresolved), `approvals` (latest reviews that approve), `approvers` (their GitHub logins, at most 20; left out when none is known), `comments` (conversation plus review comments; left out when the PR has more than 100 review threads), `draft`, `mergeable` (`conflict`) and `autoMerge`), at once when they change and again every 30 s, so a push dch missed or cleared is repaired. `checked` is the epoch seconds of the last time `gh` answered for every listed pull request (left out until the first such read); it moves about once a minute while the session is active, so it does not make each run push.
   When the pull request state is older than a minute, it asks `gh` (one GraphQL call each) for each one's state and those fields in the background. It never
   waits on dch or `gh`. Without `DCH_SESSION` it pushes nothing. Its files (pull request state, the last push) live in
   `hud/` in the kit's state folder. It replaces your status line while it is on; Remove puts yours back.
@@ -177,7 +177,7 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   failed step (runner or network trouble), holds while the status page in `actions_status_url` reports an Actions
   outage, and with a local repo folder
   pushes an empty commit as the last retrigger (never on an approved pull request: the new head would dismiss the
-  approvals, so it exits 3 asking for a rerun by hand). It merges the pull request once it is approved, green and has no
+  approvals, so it exits 3 asking for a rerun by hand). It merges the pull request once it is approved, green with at least one reported check and has no
   requested reviewer (`AUTOMERGE=0` only watches; `MERGE_METHOD=merge|rebase|squash`, default `squash`). It exits 0
   when the pull request is merged or closed, and 3 when only the author can move it, with the next action on the last
   line: new review comments on an unresolved thread, unresolved threads already open when the watch starts, a draft,

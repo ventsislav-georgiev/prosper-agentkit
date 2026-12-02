@@ -86,11 +86,18 @@ const CI = { SUCCESS: 'pass', FAILURE: 'fail', ERROR: 'fail', PENDING: 'pending'
 const REVIEW = { APPROVED: 'approved', CHANGES_REQUESTED: 'changes_requested', REVIEW_REQUIRED: 'required' };
 const CI_VALUES = new Set(Object.values(CI)), REVIEW_VALUES = new Set(Object.values(REVIEW));
 const COUNTS = ['threads', 'threads_total', 'approvals', 'comments']; // non-negative integers, absent when unknown
+const LOGIN = /^[A-Za-z0-9-]{1,39}$/; // GitHub's login charset and length
+const MAX_APPROVERS = 20;
 function statusOf(pr) {
   const o = {};
   if (CI_VALUES.has(pr?.ci)) o.ci = pr.ci;
   if (REVIEW_VALUES.has(pr?.review)) o.review = pr.review;
   for (const k of COUNTS) if (Number.isInteger(pr?.[k]) && pr[k] >= 0) o[k] = pr[k];
+  // logins of the approving reviewers; an empty list is left out (unknown or none, `approvals` tells which)
+  if (Array.isArray(pr?.approvers)) {
+    const a = pr.approvers.filter((l) => typeof l === 'string' && LOGIN.test(l)).slice(0, MAX_APPROVERS);
+    if (a.length) o.approvers = a;
+  }
   if (pr?.draft === true) o.draft = true;
   if (pr?.mergeable === 'conflict') o.mergeable = 'conflict';
   if (pr?.autoMerge === true) o.autoMerge = true;
@@ -109,7 +116,12 @@ function statusFrom(p) {
   if (Array.isArray(tn) && Number.isInteger(tt) && tt <= 100 && tn.length === tt) o.threads = tn.filter((t) => t?.isResolved === false).length;
   if (Number.isInteger(tt)) o.threads_total = tt;
   const rev = p.latestOpinionatedReviews?.nodes; // already the latest per reviewer
-  if (Array.isArray(rev)) o.approvals = rev.filter((r) => r?.state === 'APPROVED').length;
+  if (Array.isArray(rev)) {
+    const ok = rev.filter((r) => r?.state === 'APPROVED');
+    o.approvals = ok.length; // counts every approval, even those whose login is skipped below
+    const a = statusOf({ approvers: ok.map((r) => r.author?.login) }).approvers; // a missing author (ghost) or bad login is skipped
+    if (a) o.approvers = a;
+  }
   // conversation + review comments; left out when a thread count is missing or past the first 100 (it would undercount)
   const conv = p.comments?.totalCount, th = p.reviewThreads?.nodes;
   if (Number.isInteger(conv) && Number.isInteger(tt) && tt <= 100 && Array.isArray(th) && th.every((t) => Number.isInteger(t?.comments?.totalCount))) {
@@ -123,7 +135,7 @@ function statusFrom(p) {
 
 const QUERY = 'query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){'
   + 'state title isDraft mergeable reviewDecision autoMergeRequest{enabledAt} '
-  + 'commits(last:1){nodes{commit{statusCheckRollup{state}}}} comments{totalCount} latestOpinionatedReviews(first:100){nodes{state}} '
+  + 'commits(last:1){nodes{commit{statusCheckRollup{state}}}} comments{totalCount} latestOpinionatedReviews(first:100){nodes{state author{login}}} '
   + 'reviewThreads(first:100){totalCount nodes{isResolved comments{totalCount}}}}}}';
 const GONE = /Could not resolve to a (Repository|PullRequest)/;
 
@@ -206,7 +218,7 @@ function refresh(sid) {
       delete state.open[url]; // closed unmerged is not an achievement, just drop it
     } else {
       pr.title = clean(info.title);
-      for (const k of ['ci', 'review', ...COUNTS, 'draft', 'mergeable', 'autoMerge']) delete pr[k];
+      for (const k of ['ci', 'review', ...COUNTS, 'approvers', 'draft', 'mergeable', 'autoMerge']) delete pr[k];
       Object.assign(pr, statusFrom(info));
     }
   }
