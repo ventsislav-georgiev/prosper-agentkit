@@ -1,9 +1,22 @@
-"""Stats for the stats modal as JSON (schema 1): totals, each group, each session. See spend-report.py's usage.
+"""Stats for the stats modal as JSON (schema 2): totals, each group, each session. See spend-report.py's usage.
 
 A session is every main transcript of that name (custom title, else agent name, else file id) and its workers
 (entries.py ties them to entries and tiers). Points: each account's measured weekly-utilization rise (points.py) is
 split over the usage rows since its reading last rose, weighted by list-price dollars; a row belongs to the session
 whose transcript id is its `sess`, else to "unattributed". Accounts show by label only. Groups come from the caller.
+
+Per group, next to `totals` (over the chosen window): `week_points` (the group's points inside each account's CURRENT
+reset week only, so its share of the week never passes 100% on a long window); `qa_spend` (dollars, main + workers, of
+the members whose name ends in `-qa`); `qa_share` (qa_spend / the group's spend, 0..1); `defects` {count, fail_reviews,
+qa_findings} in the window, by the members' ledger projects (each member's `ledger_project`): a review event with
+verdict fail on an entry of those projects, by any actor, counts 1; a round appended on a `-qa` member's project by any
+actor not starting with `worker-` (workers report fixes), or on any member's project by an actor ending in `-qa`,
+counts its finding lines (a line whose first word, after
+leading spaces and marks like "-", "*" or "**", is n<N> or f<N> in either case; INFO lines are no defect and h<N> holds
+already arrive as fail reviews); `count` = fail_reviews + qa_findings; `defects_per_100_usd_qa` (null when qa_spend is
+0). A project two groups reach counts in each; `totals.defects` at the top counts each event once over every session's
+project. Schema 2 keeps every schema 1
+field.
 """
 import argparse, json, math, os, re, sqlite3, sys, time
 from collections import defaultdict
@@ -77,6 +90,35 @@ def ledger(start, end):
     for p, i in done:
         if p in out:
             out[p]["closed"][i] = set(prs[(p, i)])
+    return out
+
+
+FINDING = re.compile(r"^[^\w\n]*[nNfF]\d+\b", re.M)   # shortcut: the QA finding-line marks as written today
+
+
+def defect_events(start, end):
+    """[(event id, project, 'fail_review' | 'qa_finding', defects, actor ends in -qa)] in the window, read-only: a fail
+    review is 1 defect, a round its finding lines (a round without one, or by a worker-* actor, is left out); [] if the ledger is unreadable."""
+    s, e = (datetime.fromtimestamp(x, timezone.utc).isoformat(timespec="seconds") for x in (start, end))
+    out = []
+    try:
+        con = sqlite3.connect(ledger_uri(), uri=True)
+        try:
+            for n, p, who, action, payload in con.execute("select id, project, actor, action, payload from events where occurred_at >= ? "
+                                                    "and occurred_at < ? and action in ('append:review','append:round')", (s, e)):
+                try:
+                    pl = json.loads(payload)
+                except ValueError:
+                    continue
+                k = len(FINDING.findall(pl.get("text") or "")) if action == "append:round" else 0
+                if action == "append:review" and pl.get("verdict") == "fail":
+                    out.append((n, p, "fail_review", 1, False))
+                elif k and not (who or "").startswith("worker-"):   # workers report fixes, never findings
+                    out.append((n, p, "qa_finding", k, (who or "").endswith("-qa")))
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pass   # ledger() already said so
     return out
 
 
@@ -155,14 +197,50 @@ def capacity(obs, end, lab, small):
     return {"account_weeks": weeks, "week_points_used": used, "resets": resets}
 
 
-def stats(groups, start, end, mains, workers, rows, led, known, small):
+def week_starts(obs, end):
+    """{account: start of its current reset week}: a week before the reset still ahead, else the reset that passed."""
+    out = {}
+    for a, rs in obs.items():
+        last = next((x for x in reversed(rs) if x[1] is not None and x[0] < end), None)
+        r = last[2] if last and isinstance(last[2], (int, float)) else None
+        out[a] = (r - 7 * 86400 if r > end else r) if r else end - 7 * 86400
+    return out
+
+
+def defect_count(projects, qa_projects, events):
+    """{count, fail_reviews, qa_findings} of the events on those projects, each event once: a fail review, and a finding
+    round on one of qa_projects (the -qa members' projects) or by a -qa actor."""
+    d = {"count": 0, "fail_reviews": 0, "qa_findings": 0}
+    for p, kind, k, qa_actor in {e[0]: e[1:] for e in events}.values():
+        if p in projects and (kind == "fail_review" or p in qa_projects or qa_actor):
+            d["fail_reviews" if kind == "fail_review" else "qa_findings"] += k
+            d["count"] += k
+    return d
+
+
+def qa_return(ms, r, week, defects):
+    """A group's QA numbers from its members' session() rows, its in-week points and the window's defect events
+    (attributed by the members' ledger projects; a member with none adds nothing)."""
+    usd = lambda x: r[x]["spend_usd"]["main"] + r[x]["spend_usd"]["workers"]
+    qa, spend = [x for x in ms if x.endswith("-qa")], sum(usd(x) for x in ms)
+    qa_usd = sum(usd(x) for x in qa)
+    d = defect_count({r[x]["ledger_project"] for x in ms} - {None}, {r[x]["ledger_project"] for x in qa} - {None}, defects)
+    return {"week_points": sum(p for x in ms for _, _, p in week.get(x, [])), "qa_spend": qa_usd,
+            "qa_share": qa_usd / spend if spend else 0.0, "defects": d,
+            "defects_per_100_usd_qa": d["count"] * 100 / qa_usd if qa_usd else None}
+
+
+def stats(groups, start, end, mains, workers, rows, led, known, small, defects=()):
     """The document from entries.collect's transcripts, converted usage rows, ledger() and the known account labels;
     groups = [(name, [member names])]."""
     obs = readings(rows)
     n = iter(range(1, 1 << 30))
     hidden = defaultdict(lambda: f"unlabeled-{next(n)}")   # an account without a label never shows its id
     lab = lambda a: a if a in known else hidden[a]
-    got, un = split(obs, {os.path.basename(p)[:-6]: m[0] for p, m in mains.items()}, start, end)
+    owner = {os.path.basename(p)[:-6]: m[0] for p, m in mains.items()}
+    got, un = split(obs, owner, start, end)
+    ws = week_starts(obs, end)
+    week = {x: [(a, t, p) for a, t, p in v if t >= ws.get(a, 0)] for x, v in split(obs, owner, min([start, *ws.values()]), end)[0].items()}
     paths = defaultdict(list)
     for p, m in sorted(mains.items()):
         paths[m[0]].append(p)
@@ -170,9 +248,13 @@ def stats(groups, start, end, mains, workers, rows, led, known, small):
     groups = [(g, list(dict.fromkeys(ms))) for g, ms in groups]
     grouped = {x for _, ms in groups for x in ms}
     r = {x: session(x, paths.get(x, []), mains, workers, got.get(x, []), led, lab) for x in sorted(active) + sorted(grouped - active)}
-    return rounded({"schema": 1, "window": {"since": iso(start), "until": iso(end)},
-                    "totals": total([r[x] for x in sorted(active)]),
-                    "groups": [{"name": g, "members": ms, "totals": total([r[x] for x in ms])} for g, ms in groups],
+    defects = [(n, (led.get(p) or {}).get("alias_of") or p, *e) for n, p, *e in defects]   # an alias's events count for its project
+    proj = lambda xs: {r[x]["ledger_project"] for x in xs} - {None}
+    return rounded({"schema": 2, "window": {"since": iso(start), "until": iso(end)},
+                    "totals": {**total([r[x] for x in sorted(active)]),
+                               "defects": defect_count(proj(r), proj(x for x in r if x.endswith("-qa")), defects)},
+                    "groups": [{"name": g, "members": ms, "totals": total([r[x] for x in ms]),
+                                **qa_return(ms, r, week, defects)} for g, ms in groups],
                     "sessions": {x: {**{k: r[x][k] for k in ("name", "found", "ledger_project")}, **total([r[x]])} for x in r},
                     "ungrouped": sorted(active - grouped), "unattributed": {"points": un},
                     "capacity": capacity(obs, end, lab, small)})
@@ -204,6 +286,38 @@ def selftest():
                       "waste": {"compactions": [], "cache_expiry_rewrites_usd": 0, "workers_over_200k": 0, "ack_messages": 0},
                       "output": {"entries_closed": {("p", i) for i in ids}, "prs_merged": set()}}
     assert total([o("1", "2"), o("2", "3")])["output"]["entries_closed"] == 3, "an entry counts once across sessions"
+    # QA return and week_points: a 30-day window holds an older reset week (3 points to a) and the current one (2 to a-qa, 1 to b)
+    E, D = 20 * 86400.0, 86400.0
+    wk = lambda t, u, ss, reset: {"t": E + t * D, "acct": "acct-a", "conv": ss + "/", "usage": {"output_tokens": 1000},
+                                 "limits": {"seven_day": {"utilization": u, "reset": E + reset * D}}}
+    rows = [wk(-10, .10, "sa", -5), wk(-9, .13, "sa", -5), wk(-3, .02, "sq", 2), wk(-2, .04, "sq", 2), wk(-1, .05, "sb", 2)]
+    # defects go by the members' ledger projects (found from the start folder), not by who wrote the event
+    mains = {f"/p/{n}.jsonl": (m, 1.0, set(), {**x, "cwd": c}) for n, m, c in
+             (("sa", "a", "/w/pj"), ("sq", "a-qa", "/w/pj/sub"), ("sb", "b", "/w/ot"))}
+    led = {p: {"paths": ps, "alias_of": al, "closed": {}, "reviews": []}
+           for p, ps, al in (("pj", ["/w/pj"], None), ("ot", ["/w/ot"], None), ("al", [], "pj"), ("far", ["/w/far"], None))}
+    # (id, project, kind, defects, actor ends in -qa): pj is a-qa's project, so its rounds count whoever wrote them; on ot
+    # (no -qa member) only a -qa actor's round counts; far is no member's project; event 6 is read twice and counts once
+    ev = [(1, "pj", "fail_review", 1, False), (2, "pj", "qa_finding", 1, False), (3, "al", "qa_finding", 3, False),
+          (4, "ot", "fail_review", 1, False), (5, "far", "fail_review", 1, False), (6, "ot", "qa_finding", 2, True),
+          (6, "ot", "qa_finding", 2, True), (7, "ot", "qa_finding", 1, False), (8, "far", "qa_finding", 1, True)]
+    gs = [("g", ["a", "a-qa"]), ("h", ["b"]), ("nobody", ["zz"]), ("both", ["a", "b"])]
+    doc = stats(gs, E - 30 * D, E, mains, [], rows, led, {"acct-a"}, set(), ev)
+    wide = doc["groups"]
+    narrow = stats(gs, E - 7 * D, E, mains, [], rows, led, {"acct-a"}, set(), ev)["groups"]
+    assert [(x["totals"]["points"]["total"], x["week_points"]) for x in wide] == [(5, 2), (1, 1), (0, 0), (4, 1)], wide
+    assert [(x["totals"]["points"]["total"], x["week_points"]) for x in narrow] == [(2, 2), (1, 1), (0, 0), (1, 1)], narrow
+    g, h, z, both = wide
+    assert both["defects"] == {"count": 4, "fail_reviews": 2, "qa_findings": 2}, "no -qa member: only a -qa actor's round"
+    assert doc["totals"]["defects"] == {"count": 8, "fail_reviews": 2, "qa_findings": 6}, "a shared project: once overall"
+    assert (g["qa_spend"], g["qa_share"], g["defects"], g["defects_per_100_usd_qa"]) == (
+        1.0, .5, {"count": 5, "fail_reviews": 1, "qa_findings": 4}, 500.0), g
+    assert (h["qa_spend"], h["qa_share"], h["defects"], h["defects_per_100_usd_qa"]) == (
+        0, 0.0, {"count": 3, "fail_reviews": 1, "qa_findings": 2}, None), "no -qa member: no QA spend, so no rate"
+    # finding lines: n<N> / f<N> first word in either case after marks; not INFO, not h<N> holds, not a later word
+    text = "pass 1\nn1 a\n - F2: b\n**f3** c\n\tN4 d\nINFO: e\nh1 hold\nnote n5\nf2x\n* \nn"
+    assert len(FINDING.findall(text)) == 4, FINDING.findall(text)
+    assert (z["qa_share"], z["qa_spend"], z["defects"]["count"]) == (0.0, 0, 0), "no ledger project: no share, no defects"
     print("stats: checks passed")
 
 
@@ -231,7 +345,8 @@ def main():
     mains, workers = collect(start, end, os.path.join(state, "spend", "scan-cache") if state else None)
     # a reset window holding the start opened at most a week before it; a day of slack for the file date's zone
     rows = list(usage_rows(datetime.fromtimestamp(start - 8 * 86400).strftime("%Y-%m-%d")))
-    doc = stats(groups, start, end, mains, workers, rows, ledger(start, end), set(labels().values()), small_accounts())
+    doc = stats(groups, start, end, mains, workers, rows, ledger(start, end), set(labels().values()), small_accounts(),
+                defect_events(start, end))
     write(json.dumps(doc, indent=1) + "\n", a.out, ".stats-")
 
 

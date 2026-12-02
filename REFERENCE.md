@@ -154,8 +154,13 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   `expiry`, `byproject`, `tokens`, `ctxsize`, `revive`, `points`, `accounts`, `fit`, `compact`, `supervisor`, `floor`,
   `entries` (worker tokens and $ per ledger entry and tier as JSON, for `todo.py stats`; under the kit runner it writes `$KIT_STATE_DIR/spend/entries.json` unless `--out` names a file or `-`),
   `stats [--group NAME=a,b ...] [--sessions a,b] [--since 7d|T] [--until T] --json [--out FILE]` (the stats modal's one
-  source, schema 1: `totals` over every session active in the window, `groups` in the order given with members and
-  totals, `sessions` by name, `ungrouped`, `unattributed` points and `capacity`; each account's measured weekly points
+  source, schema 2: `totals` over every session active in the window, `groups` in the order given with members,
+  `totals`, `week_points` (the group's points inside each account's current reset week only, not the window), `qa_spend`
+  and `qa_share` (members named `*-qa`: their dollars and their 0..1 share of the group's spend), `defects`
+  {`count`, `fail_reviews`, `qa_findings`} (window, by the members' ledger projects: each fail review on those projects'
+  entries, plus the finding lines of rounds on a `-qa` member's project by any actor but `worker-*` or on any member's
+  project by a `-qa` actor, a finding line being one whose first word is n<N> or f<N> in either case (INFO lines and h<N> holds not counted);
+  a project two groups reach counts in each, `totals.defects` counts each event once) and `defects_per_100_usd_qa` (null without QA spend), `sessions` by name, `ungrouped`, `unattributed` points and `capacity`; each account's measured weekly points
   are split over sessions by list-price weight, accounts by label only; the caller passes group membership each
   time; under the kit runner it keeps read transcript facts in `$KIT_STATE_DIR/spend/scan-cache`) and `selftest`, and `spend-report.py` alone prints them. Its modules live in `lib/spend/`. It reads transcripts from
   `$CLAUDE_CONFIG_DIR/projects` (else `~/.claude/projects`), Prosper's ccpool files from `$PROSPER_CCPOOL_DIR` (else
