@@ -14,6 +14,8 @@ A way of working for Claude Code, installed and removed by Prosper as one kit.
 - **Pieces:** every part is its own piece; switch any of them off on the install sheet.
 - **Details:** this page explains how the parts fit together. [REFERENCE.md](REFERENCE.md) has every piece, setting and
   file.
+- **Guide:** [the agent loop map](docs/agent-loop/index.html) is a slide-by-slide tour of how this way of working grew,
+  from one session to the loop that runs without you. It is also this repo's GitHub Pages site.
 
 ## How it works
 

@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The agent loop</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #0b0f14; --panel: #11161d; --node: #151b23; --line: #3a4554; --text: #eef3f8; --muted: #b4c0cd;
+    --c-me: #f0b429; --c-run: #58a6ff; --c-work: #3fb950; --c-qa: #d2a8ff; --c-watch: #ff9e64; --c-guard: #f85149; --c-base: #7ee0d6;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; font-feature-settings: "locl" 0; }
+  body { display: grid; grid-template-rows: auto 1fr; overflow: hidden; }
+  header { display: flex; align-items: center; gap: 18px; padding: 14px 24px; border-bottom: 1px solid #1d2530; }
+  header h1 { font-size: 18px; font-weight: 650; margin: 0; letter-spacing: .2px; white-space: nowrap; }
+  header h1 span { color: #c5cfda; font-weight: 400; }
+  nav { display: flex; gap: 6px; flex-wrap: wrap; }
+  nav button { background: #151b23; color: #c5cfda; border: 1px solid #263040; border-radius: 999px;
+    padding: 5px 12px; font: inherit; font-size: 13px; cursor: pointer; transition: all .2s; }
+  nav button:hover { color: var(--text); border-color: #3b4a5e; }
+  nav button.on { color: #0b0f14; background: var(--text); border-color: var(--text); font-weight: 600; }
+  main { display: grid; grid-template-columns: 1fr clamp(380px, 25vw, 540px); min-height: 0; }
+  #stage { position: relative; min-width: 0; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 10px 6px 10px 18px; }
+  svg { width: 100%; height: 100%; max-height: calc(100vh - 70px); }
+  aside { background: var(--panel); border-left: 1px solid #1d2530; padding: 26px 26px 20px; overflow-y: auto; display: flex; flex-direction: column; }
+  aside .num { font-size: clamp(14px, .8vw, 16px); color: var(--muted); letter-spacing: .5px; text-transform: uppercase; }
+  aside h2 { margin: 6px 0 16px; font-size: clamp(26px, 1.5vw, 32px); line-height: 1.15; }
+  aside ul { margin: 0 0 18px; padding-left: 18px; line-height: 1.5; font-size: clamp(17px, 1.05vw, 21px); }
+  aside li { margin-bottom: 10px; color: #b9c4d0; }
+  aside li.quote { list-style: none; margin: 4px 0 14px -18px; padding: 2px 0 2px 14px; border-left: 3px solid var(--accent, var(--c-run));
+    font-style: italic; color: var(--text); font-size: 1.06em; }
+  aside li.sub { margin: -4px 0 6px 20px; list-style: circle; font-size: .94em; }
+  aside li b { color: var(--text); font-weight: 650; }
+  aside li i, aside .show i { color: #dde5ee; }
+  aside code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .88em; color: var(--text);
+    background: #1c2430; border: 1px solid #2a3442; border-radius: 5px; padding: 0 4px; white-space: nowrap; }
+  aside .big { border-left: 3px solid var(--accent, var(--c-run)); padding: 8px 0 8px 14px; margin: 4px 0 18px; font-size: clamp(18px, 1.05vw, 21px); line-height: 1.35; }
+  aside .big .tiers { display: grid; grid-template-columns: max-content max-content max-content; column-gap: 16px; margin-top: 4px; font-size: .95em; line-height: 1.3; }
+  aside .big .tiers .e { color: #8b98a8; }
+  aside .big .tiers .x { font-weight: 700; color: var(--accent, var(--c-run)); text-align: right; }
+  aside .big b { display: block; font-size: clamp(30px, 1.9vw, 40px); line-height: 1.1; margin-bottom: 2px; color: var(--accent, var(--c-run)); }
+  aside .show { margin-top: auto; font-size: clamp(14px, .85vw, 17px); color: var(--muted); border-top: 1px solid #222b36; padding-top: 12px; line-height: 1.45; }
+  aside .show b { color: var(--text); font-weight: 600; }
+  .keys { font-size: 13px; color: #8593a3; margin-top: 10px; }
+  .next { display: block; width: 100%; text-align: left; margin-top: 14px; padding: 10px 14px; cursor: pointer;
+    background: #151b23; color: var(--text); border: 1px solid var(--accent, var(--c-run)); border-radius: 10px;
+    font: inherit; font-size: clamp(15px, .95vw, 19px); line-height: 1.4; transition: background .2s; }
+  .next:hover { background: #1c2430; }
+  .next q { font-style: italic; quotes: none; }
+  .next span { display: block; font-size: 12px; color: var(--accent, var(--c-run)); text-transform: uppercase; letter-spacing: .5px; margin-bottom: 2px; }
+
+  .node rect { fill: var(--node); stroke: var(--c); stroke-width: 1.8; transition: all .35s; }
+  .node .t { font-size: 21px; font-weight: 650; fill: var(--text); }
+  .node .s { font-size: 15px; fill: var(--muted); }
+  .node .s .k { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-weight: 500; fill: var(--text); }
+  .node .s .em { font-weight: 600; fill: var(--text); }
+  .node .s.sweep { fill: var(--c-watch); font-weight: 600; }
+  .node .t.mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 20px; font-weight: 600; }
+  .node { cursor: pointer; transition: opacity .35s; }
+  .node:hover rect { stroke-width: 2.6; }
+  .edge path { fill: none; stroke: var(--line); stroke-width: 1.8; transition: all .35s; }
+  .edge.dash path { stroke-dasharray: 6 5; }
+  .edge text { font-style: italic; font-size: 14px; fill: #a9b6c4; paint-order: stroke; stroke: var(--bg); stroke-width: 5px; stroke-linejoin: round; transition: opacity .35s; }
+  .zone rect { fill: rgba(248, 81, 73, .035); stroke: var(--c-guard); stroke-width: 1.4; stroke-dasharray: 3 6; transition: all .35s; }
+  .zone text { font-size: 14px; fill: var(--c-guard); font-weight: 600; letter-spacing: .4px; }
+  .zone { cursor: pointer; transition: opacity .35s; }
+  .chip rect { fill: var(--bg); stroke: #8b98a8; stroke-width: 1.2; }
+  .chip text { font-size: 11px; font-weight: 700; fill: #c5cfda; letter-spacing: .6px; }
+  .zone .chip rect, svg.focus .zone.on .chip rect { fill: var(--bg); stroke: #8b98a8; stroke-width: 1.2; stroke-dasharray: none; }
+  .zone .chip text { font-size: 11px; font-weight: 700; fill: #c5cfda; letter-spacing: .6px; }
+  .legend > text { font-size: 13px; fill: #8593a3; }
+  .band { font-size: 13px; fill: #8593a3; letter-spacing: 1.5px; text-transform: uppercase; }
+
+  svg.focus .node, svg.focus .edge, svg.focus .zone { opacity: .2; }
+  svg.focus .on { opacity: 1; }
+  svg [data-p] { transition: opacity .35s; }
+  svg [data-p].hid { opacity: 0 !important; pointer-events: none; }
+  svg.focus .node.on rect { stroke-width: 2.8; filter: url(#glow); }
+  svg.focus .edge.on path { stroke: var(--text); stroke-width: 2.2; }
+  svg.focus .edge.on text { fill: var(--text); }
+  svg.focus .zone.on rect { fill: rgba(248, 81, 73, .09); stroke-width: 2.2; }
+  .flow { stroke-dasharray: 8 8 !important; animation: flow 1.2s linear infinite; }
+  @keyframes flow { to { stroke-dashoffset: -16; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>The agent loop <span>· how I let the agents work on their own</span></h1>
+  <nav id="nav"></nav>
+</header>
+<main>
+  <div id="stage">
+    <svg id="map" viewBox="0 -46 1200 760" aria-label="Map of the agent loop">
+      <defs>
+        <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#6b7a8c"/>
+        </marker>
+        <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+          <feGaussianBlur stdDeviation="5" result="b"/>
+          <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+        </filter>
+      </defs>
+
+      <g class="legend" data-p="4"><g class="chip"><rect x="1036" y="-40" width="34" height="18" rx="9"/><text x="1053" y="-27" text-anchor="middle">kit</text></g><text x="1078" y="-27">prosper-agentkit</text></g>
+
+      <!-- guard rails zone -->
+      <g class="zone" data-p="6">
+        <rect rx="22" x="280" y="18" width="565" height="338"/>
+        <g class="chip"><rect x="298" y="347" width="34" height="18" rx="9"/><text x="315" y="360" text-anchor="middle">kit</text></g>
+        <text x="832" y="351" text-anchor="end">GUARD RAILS · prodguard · killguard · removeguard · compactguard</text>
+      </g>
+
+      <!-- edges -->
+      <g class="edge" data-p="4 8"><path d="M212,75 L296,75" marker-end="url(#arr)"/><text x="228" y="66">goals</text></g>
+      <g class="edge" data-p="4"><path d="M380,132 L380,246" marker-end="url(#arr)"/><text x="322" y="185">tasks</text></g>
+      <g class="edge dash" data-p="4"><path d="M450,248 L450,134" marker-end="url(#arr)"/><text x="458" y="185">path to</text><text x="458" y="200">the report</text></g>
+      <g class="edge" data-p="4"><path d="M524,75 L596,75" marker-start="url(#arr)" marker-end="url(#arr)"/><text x="548" y="66">all</text></g>
+      <g class="edge" data-p="4 8"><path d="M710,36 C710,-30 125,-30 125,36" marker-end="url(#arr)"/><text x="417" y="-22" text-anchor="middle">Questions (OQ): I answer when I have time</text></g>
+      <g class="edge" data-p="5"><path d="M524,124 C560,155 595,205 640,246" marker-end="url(#arr)"/><text x="566" y="150">confirm</text></g>
+      <g class="edge" data-p="5"><path d="M596,300 L526,300" marker-end="url(#arr)"/><text x="562" y="274" text-anchor="middle">back for</text><text x="562" y="290" text-anchor="middle">a fix</text></g>
+      <g class="edge" data-p="5"><path d="M380,334 L380,414" marker-end="url(#arr)"/><text x="388" y="384">commit · PR</text></g>
+      <g class="edge" data-p="5"><path d="M458,450 L482,450" marker-end="url(#arr)"/></g>
+      <g class="edge" data-p="5"><path d="M696,450 L720,450" marker-end="url(#arr)"/></g>
+      <g class="edge" data-p="5"><path d="M906,450 L930,450" marker-end="url(#arr)"/></g>
+      <g class="edge dash" data-p="5"><path d="M815,486 C815,530 380,530 380,490" marker-end="url(#arr)"/><text x="520" y="534">fix and push until it passes</text></g>
+      <g class="edge" data-p="7"><path d="M896,96 L826,82" marker-end="url(#arr)"/><text x="846" y="52">new</text><text x="846" y="66">tasks</text></g>
+      <g class="edge" data-p="3"><path d="M430,572 C300,520 140,440 125,340" marker-end="url(#arr)"/><text x="178" y="398">push only</text><text x="178" y="414">when it needs me</text></g>
+      <g class="edge" data-p="3 8"><path d="M125,248 L125,116" marker-end="url(#arr)"/><text x="134" y="186">control</text><text x="134" y="201">from anywhere</text></g>
+
+      <!-- nodes -->
+      <g class="node" data-p="1 8" style="--c: var(--c-me)">
+        <rect rx="14" x="40" y="40" width="172" height="72"/>
+        <text class="t" x="58" y="72">Me</text>
+        <text class="s" x="58" y="95">goals · answers</text>
+      </g>
+      <g class="node" data-p="3" style="--c: var(--c-me)">
+        <rect rx="14" x="40" y="250" width="172" height="86"/>
+        <text class="t" x="58" y="282">The phone</text>
+        <text class="s" x="58" y="304"><tspan class="em">Prosper Remote</tspan> (iOS)</text>
+        <text class="s" x="58" y="322">Live Activity · push</text>
+      </g>
+      <g class="node" data-p="4 7" style="--c: var(--c-run)">
+        <rect rx="14" x="300" y="38" width="224" height="94"/>
+        <g class="chip"><rect x="480" y="29" width="34" height="18" rx="9"/><text x="497" y="42" text-anchor="middle">kit</text></g>
+        <text class="t" x="318" y="70">Supervisor <tspan font-size="13" font-weight="500" fill="#8b98a8">opus high</tspan></text>
+        <text class="s" x="318" y="93">hands out tasks · reviews</text>
+        <text class="s sweep" x="318" y="114">↻ sweep every 30 min</text>
+      </g>
+      <g class="node" data-p="4" style="--c: var(--c-work)">
+        <rect rx="14" x="300" y="250" width="224" height="84"/>
+        <g class="chip"><rect x="480" y="241" width="34" height="18" rx="9"/><text x="497" y="254" text-anchor="middle">kit</text></g>
+        <text class="t" x="318" y="281">Workers</text>
+        <text class="s" x="318" y="303"><tspan class="em">Haiku · Sonnet · Opus</tspan></text>
+        <text class="s" x="318" y="321">short · result in a file</text>
+      </g>
+      <g class="node" data-p="4" style="--c: var(--c-run)">
+        <rect rx="14" x="600" y="38" width="226" height="94"/>
+        <g class="chip"><rect x="782" y="29" width="34" height="18" rx="9"/><text x="799" y="42" text-anchor="middle">kit</text></g>
+        <text class="t" x="618" y="70">Ledger + OQ</text>
+        <text class="s" x="618" y="93">plan and memory, in SQLite</text>
+        <text class="s" x="618" y="114">one for every session</text>
+      </g>
+      <g class="node" data-p="5" style="--c: var(--c-qa)">
+        <rect rx="14" x="600" y="250" width="226" height="84"/>
+        <g class="chip"><rect x="782" y="241" width="34" height="18" rx="9"/><text x="799" y="254" text-anchor="middle">kit</text></g>
+        <text class="t" x="618" y="281">QA session <tspan font-size="13" font-weight="500" fill="#8b98a8">opus high</tspan></text>
+        <text class="s" x="618" y="303">neighbour session, no roles</text>
+        <text class="s" x="618" y="321">looks for what was missed</text>
+      </g>
+      <g class="node" data-p="7" style="--c: var(--c-watch)">
+        <rect rx="14" x="900" y="38" width="260" height="164"/>
+        <g class="chip"><rect x="1116" y="29" width="34" height="18" rx="9"/><text x="1133" y="42" text-anchor="middle">kit</text></g>
+        <text class="t" x="918" y="70">Heartbeat sessions</text>
+        <text class="s" x="918" y="96"><tspan class="k">perf-1</tspan> · performance</text>
+        <text class="s" x="918" y="117"><tspan class="k">sec-1</tspan> · security</text>
+        <text class="s" x="918" y="138"><tspan class="k">cost-1</tspan> · GCP spend</text>
+        <text class="s" x="918" y="159"><tspan class="k">session-tokens</tspan> · limits</text>
+        <text class="s" x="918" y="180"><tspan class="k">cdv2-qa</tspan> · deploys</text>
+      </g>
+      <g class="node" data-p="5" style="--c: var(--c-qa)">
+        <rect rx="14" x="300" y="418" width="158" height="64"/>
+        <text class="t" x="318" y="448">PR</text>
+        <text class="s" x="318" y="468">no human review</text>
+      </g>
+      <g class="node" data-p="5" style="--c: var(--c-qa)">
+        <rect rx="14" x="486" y="418" width="210" height="64"/>
+        <text class="t" x="504" y="448">AI reviewer</text>
+        <text class="s" x="504" y="468">another model, fresh eyes</text>
+      </g>
+      <g class="node" data-p="5" style="--c: var(--c-qa)">
+        <rect rx="14" x="724" y="418" width="182" height="64"/>
+        <g class="chip"><rect x="862" y="409" width="34" height="18" rx="9"/><text x="879" y="422" text-anchor="middle">kit</text></g>
+        <text class="t mono" x="742" y="448">pr-watch</text>
+        <text class="s" x="742" y="468">keeps going to merge</text>
+      </g>
+      <g class="node" data-p="5" style="--c: var(--c-work)">
+        <rect rx="14" x="934" y="418" width="196" height="64"/>
+        <g class="chip"><rect x="1086" y="409" width="34" height="18" rx="9"/><text x="1103" y="422" text-anchor="middle">kit</text></g>
+        <text class="t" x="952" y="448">Auto-merge</text>
+        <text class="s" x="952" y="468">high risk waits for me</text>
+      </g>
+
+      <text class="band" data-p="2" x="40" y="560">The foundation</text>
+      <g class="node" data-p="2" style="--c: var(--c-base)">
+        <rect rx="14" x="40" y="574" width="250" height="92"/>
+        <text class="t mono" x="58" y="606">dch</text>
+        <text class="s" x="58" y="630">alive without a terminal</text>
+        <text class="s" x="58" y="649">back after a restart</text>
+      </g>
+      <g class="node" data-p="2" style="--c: var(--c-base)">
+        <rect rx="14" x="305" y="574" width="290" height="92"/>
+        <text class="t" x="323" y="606">Prosper <tspan font-weight="400" fill="#c5cfda">(AgentIsland)</tspan></text>
+        <text class="s" x="323" y="630">Agent Sessions · live status</text>
+        <text class="s" x="323" y="649">X-ray · History · PR badges</text>
+      </g>
+      <g class="node" data-p="3" style="--c: var(--c-base)">
+        <rect rx="14" x="610" y="574" width="270" height="92"/>
+        <text class="t" x="628" y="606">Prosper <tspan font-weight="400" fill="#c5cfda">(OpenLid)</tspan></text>
+        <text class="s" x="628" y="630">awake with the lid closed</text>
+        <text class="s" x="628" y="649">guarded by battery and power</text>
+      </g>
+      <g class="node" data-p="4" style="--c: var(--c-base)">
+        <rect rx="14" x="895" y="574" width="265" height="92"/>
+        <text class="t" x="913" y="606">Prosper <tspan font-weight="400" fill="#c5cfda">(Agent Pool)</tspan></text>
+        <text class="s" x="913" y="630">4 accounts · one local proxy</text>
+        <text class="s" x="913" y="649">a session keeps its account</text>
+      </g>
+    </svg>
+  </div>
+  <aside id="panel"></aside>
+</main>
+
+<script>
+const P = [
+  { n: 'All together', t: 'The loop that runs without me',
+    say: ['<b>Me:</b> the goals, and answers when I have time.',
+          '<b>Supervisor</b> hands out work, <b>workers</b> write it, <b>QA</b> and the <b>AI reviewer</b> check it, <code>pr-watch</code> takes it to merge.',
+          '<b>Heartbeat sessions</b> find new work; <b>guard rails</b> protect production.',
+          'Everything marked <b>kit</b> comes from <b>prosper-agentkit</b>. It also brings:',
+          '- <code>mcpbridge</code>: MCP calls survive a network switch or VPN drop',
+          '- <code>autologin</code>: AWS SSO and Vault logins stay alive',
+          '- <code>spend-report</code>, <code>ctxprobe</code>, <code>usage-audit</code>: where the limits go',
+          '- <code>slack-say</code>, the dch bridge for PR badges, <b>Ledger Stats</b> in Prosper'],
+    big: ['4514', 'tasks closed in the last 30 days, about 1076 PRs'],
+    show: 'this map, for the questions', c: 'var(--c-me)', next: '' },
+  { n: '1 · How I got here', t: 'From one session to many',
+    say: ['<b>15 years</b> of writing code, and the last year changed my work the most.',
+          '<b>One session → many → the “AI mania”</b>: more sessions than I could follow.',
+          '<b>The boring work is gone</b>, only the hard parts are left. <i>So the loop has to run without me.</i>'],
+    big: ['since August', 'small steps, each from a problem that kept interrupting me'],
+    show: 'nothing, words only', c: 'var(--c-me)', next: 'So the loop has to run without me. It starts with sessions that don’t die.' },
+  { n: '2 · Sessions stay alive and visible', t: 'dch and Prosper',
+    say: ['<code>dch</code> keeps every session <b>alive without a terminal</b> and brings it back into the same conversation after a restart.',
+          'It <b>moves sessions onto a new Claude Code</b> without stopping a single one.',
+          'In <b>Prosper</b> I see every session: <i>working</i>, <i>idle</i> or <i>waiting for me</i>.'],
+    big: ['~20', 'live sessions right now'],
+    show: '<b>Agent Sessions</b> → one long session → <b>X-ray</b> → <b>History</b> → <b>AgentIsland</b> → <code>dch</code> picker', c: 'var(--c-base)', next: 'Alive is not enough: the Mac has to stay awake while I’m away.' },
+  { n: '3 · I close the lid and walk away', t: 'OpenLid and the phone',
+    say: ['<b>OpenLid</b> keeps the Mac <b>awake with the lid closed</b>.',
+          'From the <b>phone</b> I control everything on the Mac: <i>new session, resume, stop, answer</i>.',
+          '<b>Push only when a session needs me.</b> If the Mac falls asleep, the phone wakes it.'],
+    big: ['only on “needs you”', 'push, at most one every 2 minutes per session'],
+    show: '<b>OpenLid</b> in the menu bar → <b>phone</b> via screen mirroring: card, sessions, one session, X-ray', c: 'var(--c-me)', next: 'Now, who actually does the work?' },
+  { n: '4 · Who does the work', t: 'Supervisor, workers, ledger',
+    say: ['The <b>supervisor writes no code</b>: it hands out tasks, reviews the work and keeps the ledger.',
+          '<b>Workers have a fixed model</b>: <i>Haiku</i> finds, <i>Sonnet</i> does well-defined tasks, <i>Opus</i> the harder ones. They return <b>only a file path</b>.',
+          '- <b>6 named workers</b>; a hook hands each one the lean-code rules',
+      '- <b>No Fable</b>: it is for the hardest research; our work doesn’t need it',
+          'The <b>ledger is in SQLite</b>: agents don’t forget, even after a fresh start. <b>Questions wait there</b>, and the work goes on.',
+          '- <code>todo.py</code> for tasks and questions; <code>memory.py</code> for <b>memory in three layers</b>: <i>operator</i>, <i>repo</i>, <i>session</i>. A note becomes operator-wide only after I confirm it'],
+    big: ['limit per worker', '<span class="tiers"><span>Opus</span><span class="e">high</span><span class="x">1×</span><span>Opus</span><span class="e">medium</span><span class="x">0.6×</span><span>Opus</span><span class="e">low</span><span class="x">0.13×</span><span>Sonnet</span><span class="e">medium</span><span class="x">0.09×</span><span>Sonnet</span><span class="e">low</span><span class="x">0.04×</span><span>Haiku</span><span class="e">—</span><span class="x">0.03×</span></span>'],
+    show: '<b>worker files</b> → <code>todo.py get prosper 2259</code> → <b>open questions</b> → <b>Ledger Stats</b>', c: 'var(--c-work)', next: 'Workers say “done” too early, so someone has to check.' },
+  { n: '5 · Quality without me', t: 'QA, AI reviewer, pr-watch',
+    say: ['Next to every session, a <b>neighbour QA session</b>: <i>“QA your peer’s work”</i>. It <b>didn’t write the code</b>, so it goes looking for problems.',
+          'On the PR: an <b>AI reviewer from another model</b>, and <code>pr-watch</code> keeps going <b>until it merges</b>.',
+          '- the kit’s monitors: <code>pr-watch</code>, <code>gh-run-watch</code>, <code>k8s-deploy-watch</code>; they print only changes',
+          '- review threads are <b>resolved by the agent</b>, with a fix or with evidence',
+          '<b>Auto-merge is trust, as with a senior</b>: not “never wrong”, but a process (<i>tests on several levels, watching after release, a fast revert</i>). <b>High risk</b> still goes to a person.'],
+    big: ['almost one in ten', 'review sends the work back'],
+    show: '<b>QA session</b> next to its peer in the sidebar → <b>PR badges</b> in X-ray', c: 'var(--c-qa)', next: 'If it merges on its own, it needs limits.' },
+  { n: '6 · Guard rails', t: 'Freedom, but not for everything',
+    say: ['They have the cloud CLIs and <b>wide access</b>, so they stop asking me.',
+          'Four guards as <b>hooks on every command</b>, plus <b>~100 permission rules</b> (no secrets, no disk tools):',
+          '- <b>prodguard</b>: <code>gcloud</code> <code>aws</code> <code>kubectl</code> <code>terraform</code> <code>tofu</code>; <b>production writes stop</b>',
+          '- <b>killguard</b>: no <code>pkill</code> or <code>killall</code>; <code>safekill</code> instead',
+          '- <b>removeguard</b>: no <code>rm -r $VAR</code>; <code>saferm</code> instead',
+          '- <b>compactguard</b>: caps the compaction summary',
+          '<i>A seat belt, not real protection.</i> The agents <b>know what to do</b>; guards make sure they do it <b>every time</b>.'],
+    big: ['exit 77', 'a production write waits for me'],
+    show: '<b>guard table</b> in the kit’s README', c: 'var(--c-guard)', next: 'That’s the code. But some things nobody asks for: they have to be watched.' },
+  { n: '7 · Sessions that watch on their own', t: 'Heartbeat',
+    say: ['<b>Every supervisor sweeps about every 30 min</b>: ledger, workers, PRs.',
+          'Some sessions have <b>their own tick</b> and watch what we usually watch ourselves:',
+          '- <code>perf-1</code> <i>every 2 h</i>: metrics vs a week earlier, slow SQL queries, indexes.',
+          '- <code>sec-1</code> <i>every 2 h</i>: one security area per tick.',
+          '- <code>cost-1</code> <i>a few times a day</i>: the GCP spend.',
+          '- <code>session-tokens</code> <i>daily</i>: the limits.',
+          '- <code>cdv2-qa</code> <i>every 30 min</i>: the deploys.'],
+    big: ['~700', 'tasks closed by perf-1, sec-1 and cost-1'],
+    show: '<b>heartbeat sessions</b> in the sidebar → <code>sec-1</code> tick file', c: 'var(--c-watch)', next: 'What made the biggest difference? Not the plugins.' },
+  { n: '8 · Finale', t: 'That’s how I sleep calmly',
+    say: ['<b>Not plugins</b>: I removed <i>OMC, ponytail, context-mode, rtk</i>. <b>The gain came from structure</b>, built around <i>my</i> problems.',
+          'You see <b>different problems</b> than I do. So <b>this is how I work</b> (not the best way): build tools for yourselves; the kit is a base, or a source of ideas.',
+          'What stays open for weeks is <b>direction</b>: <i>who owns this, is the risk worth it, do we do it at all</i>.',
+          '> The agents choose well. They don’t choose where to look, or which risk is worth taking.'],
+    big: ['direction', 'where to look and which risk: that’s mine'],
+    show: 'this map → <b>All</b>', c: 'var(--c-me)', next: 'That’s how I sleep calmly. Questions?' },
+];
+
+const svg = document.getElementById('map');
+const nav = document.getElementById('nav');
+const panel = document.getElementById('panel');
+const ORDER = [1, 2, 3, 4, 5, 6, 7, 8, 0];
+let cur = 1;
+
+ORDER.forEach(i => {
+  const p = P[i];
+  const b = document.createElement('button');
+  b.textContent = i === 0 ? 'All' : String(i);
+  b.title = p.n;
+  b.onclick = () => go(i);
+  nav.appendChild(b);
+});
+
+function step(d) { go(ORDER[(ORDER.indexOf(cur) + d + ORDER.length) % ORDER.length]); }
+function go(i) {
+  cur = i;
+  const p = P[cur];
+  [...nav.children].forEach((b, j) => b.classList.toggle('on', ORDER[j] === cur));
+  svg.classList.toggle('focus', cur !== 0);
+  svg.querySelectorAll('[data-p]').forEach(el => {
+    const ps = el.dataset.p.split(' ').map(Number);
+    const on = ps.includes(cur);
+    const seen = cur === 0 || ps.some(n => n >= 1 && n < cur);
+    el.classList.toggle('on', on);
+    el.classList.toggle('hid', !on && !seen);
+    const path = el.querySelector('path');
+    if (path && el.classList.contains('edge')) path.classList.toggle('flow', cur === 0 || (on && cur > 1));
+  });
+  panel.style.setProperty('--accent', p.c);
+  panel.innerHTML = `
+    <div class="num">${p.n}</div>
+    <h2>${p.t}</h2>
+    <div class="big"><b>${p.big[0]}</b>${p.big[1]}</div>
+    <ul>${p.say.map(s => s.startsWith('- ') ? `<li class="sub">${s.slice(2)}</li>` : s.startsWith('> ') ? `<li class="quote">${s.slice(2)}</li>` : `<li>${s}</li>`).join('')}</ul>
+    <div class="show"><b>On screen:</b> ${p.show}
+      ${p.next ? `<button class="next" onclick="step(1)"><span>Next →</span><q>${p.next}</q></button>` : ''}
+      <div class="keys">← → or space · 1–8, 0 for all · click a block</div></div>`;
+}
+
+svg.querySelectorAll('.node, .zone').forEach(el => {
+  el.addEventListener('click', () => go(Number(el.dataset.p.split(' ')[0])));
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') { e.preventDefault(); step(1); }
+  else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); step(-1); }
+  else if (e.key === 'Escape') go(0);
+  else if (/^[0-8]$/.test(e.key)) go(Number(e.key));
+});
+const h = location.hash.slice(1);
+go(/^[0-8]$/.test(h) ? Number(h) : 1);
+</script>
+</body>
+</html>
