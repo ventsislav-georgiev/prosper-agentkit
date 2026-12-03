@@ -182,11 +182,17 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   read-only; a missing ledger is reported, never created. `rules/daily-review-prompt.md` is a daily review prompt to
   give a spend session.
 - `dch-bridge`: the kit's Claude Code to dch integration point, run with `node`. It is Claude Code's status line
-  because that is the hook Claude Code calls on every update with the live session; it prints nothing, so no status
-  row is drawn. Each run pushes the session's pull requests to dch (`dch --meta <DCH_SESSION> '{"prs":{"open_total":N,"checked":S,"open":[…],"merged":N}}'`,
+  because that is the hook Claude Code calls on every update with the live session. It prints one line: the model's
+  display name and effort level (`model.display_name`, `effort.level` from the stdin payload) as dim text, then a coloured
+  Nerd Font glyph and a number, no labels, for the open pull requests (U+F407, blue), the open questions (U+F0186, orange)
+  and the pending schedules (U+F1DA, indigo); a count of 0 or unknown is left out. The pull request count is the bridge's
+  own `open_total`; the other two come from `dch --xray <DCH_SESSION> --questions --json` and `--schedules --json`,
+  counted as Prosper's Questions (open: not done or dropped) and Schedules (pending as drawn) tabs, read by a detached
+  refresher into `hud/xray-<session>.json` when that is older than 30 s, so the line never waits on dch. Without
+  `DCH_SESSION`, or when dch is missing or fails, those two are left out. Each run pushes the session's pull requests to dch (`dch --meta <DCH_SESSION> '{"prs":{"open_total":N,"checked":S,"open":[…],"merged":N}}'`,
   at most 50 open ones, each `{url,repo,num,title}` plus, when known, `ci` (`pass`/`fail`/`pending`), `review` (`approved`/`changes_requested`/`required`), `threads` (unresolved review threads), `threads_total` (resolved and unresolved), `approvals` (latest reviews that approve), `approvers` (their GitHub logins, at most 20; left out when none is known), `comments` (conversation plus review comments; left out when the PR has more than 100 review threads), `draft`, `mergeable` (`conflict`) and `autoMerge`), at once when they change and again every 30 s, so a push dch missed or cleared is repaired. `checked` is the epoch seconds of the last time `gh` answered for every listed pull request (left out until the first such read); it moves about once a minute while the session is active, so it does not make each run push.
   When the pull request state is older than a minute, it asks `gh` (one GraphQL call each) for each one's state and those fields in the background. It never
-  waits on dch or `gh`. Without `DCH_SESSION` it pushes nothing. Its files (pull request state, the last push) live in
+  waits on dch or `gh`. Without `DCH_SESSION` it pushes nothing. Its files (pull request state, the last push, the X-ray counts) live in
   `hud/` in the kit's state folder. It replaces your status line while it is on; Remove puts yours back.
 - `prs-hook`: a `PostToolUse` hook for `Bash` that feeds `dch-bridge`. When a `gh pr create` command
   finishes, each pull request URL (https, any host, then owner, repo, `pull` and the number) it printed is added to the

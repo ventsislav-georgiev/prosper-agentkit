@@ -33,6 +33,11 @@ dollars, the main-transcript fields 0.
 of the last reading before the window's end over the time since the current reset week began (the reset minus 7
 days), carried on to the reset; exhausts_at is the time that line crosses 100 (null when it does not before the
 reset). Both null when no reset ahead is known. The schema stays 1: keys are only ever added.
+
+`workers[].reviews` {pass, fail}: the ledger's review events in the window, by their tier (todo.py's norm_tier, the
+same key worker tiers get). A session holds those on its ledger project (an alias's count for its project) and those
+whose actor is the session's name (the reviewing session); a group or the ungrouped totals hold their members' once
+each; the overview `totals` hold every review in the window once, whatever session it reaches.
 """
 import argparse, json, math, os, re, sqlite3, sys, time
 from collections import defaultdict
@@ -44,6 +49,15 @@ from points import readings, rises
 from report import cost, ledger_uri
 
 PR = re.compile(r"https?://[^\s/]+/[^\s/]+/[^\s/]+/(?:pull|-/merge_requests)/\d+")   # todo.py's PR pattern
+TIER_ANY = re.compile(r"(opus|sonnet|haiku|fable)[-/·\s,]{0,3}(low|medium|high|xhigh|max)?", re.I)   # todo.py's
+
+
+def norm_tier(s):
+    """todo.py's norm_tier: worker-opus-medium, opus·medium and opus/medium are one key; else the tier as written."""
+    m = TIER_ANY.search(s or "") if s != "main" else None
+    if not m:
+        return s or "?"
+    return f"{m[1].lower()}/{m[2].lower()}" if m[2] else m[1].lower()
 
 
 def weight(o):
@@ -77,7 +91,8 @@ def split(obs, owner, start, end):
 
 
 def ledger(start, end):
-    """{project: {paths, alias_of, closed: {entry: PR urls}, reviews: [(tier, verdict)]}}, read-only; {} if unreadable."""
+    """{project: {paths, alias_of, closed: {entry: PR urls}, reviews: [(event id, tier, verdict, actor)]}}, read-only; {} if
+    unreadable. Every pass/fail review in the window is kept (a project missing from the projects table gets a bare row)."""
     s, e = (datetime.fromtimestamp(x, timezone.utc).isoformat(timespec="seconds") for x in (start, end))
     out, done, prs = {}, set(), defaultdict(list)
     try:
@@ -86,15 +101,16 @@ def ledger(start, end):
             for name, alias, paths in con.execute("select name, alias_of, paths from projects"):
                 out[name] = {"paths": [p.strip() for p in (paths or "").splitlines() if p.strip()], "alias_of": alias,
                              "closed": {}, "reviews": []}
-            for p, i, action, payload, at in con.execute("select project, entry_id, action, payload, occurred_at from events "
+            for n, p, i, who, action, payload, at in con.execute("select id, project, entry_id, actor, action, payload, occurred_at from events "
                                                          "where action in ('status','append:review') order by id"):
                 try:
                     pl = json.loads(payload)
                 except ValueError:
                     continue
                 if action == "append:review":
-                    if s <= at < e and pl.get("verdict") in ("pass", "fail") and p in out:
-                        out[p]["reviews"].append((pl.get("tier") or "?", pl["verdict"]))
+                    if s <= at < e and pl.get("verdict") in ("pass", "fail"):
+                        out.setdefault(p, {"paths": [], "alias_of": None, "closed": {}, "reviews": []})["reviews"].append(
+                            (n, norm_tier(pl.get("tier")), pl["verdict"], who))
                     continue
                 prs[(p, i)] += pl.get("prs") or PR.findall(pl.get("note") or "")
                 if s <= at < e and pl.get("status") == "DONE":
@@ -148,6 +164,7 @@ def project_of(name, cwd, led):
 def tiers(rows):
     out = defaultdict(lambda: {"count": 0, "usd": 0.0, "reviews": {"pass": 0, "fail": 0}})
     for tier, n, usd, verdicts in rows:
+        tier = norm_tier(tier)
         out[tier]["count"] += n
         out[tier]["usd"] += usd
         for v in verdicts:
@@ -156,16 +173,19 @@ def tiers(rows):
 
 
 def session(name, paths, mains, workers, pts, led, lab):
-    """One session's facts before summing: points as (label, time, points), PR urls as a set, compaction gaps as a list."""
+    """One session's facts before summing: points as (label, time, points), PR urls as a set, compaction gaps as a list,
+    review verdicts as a set of (event id, tier, verdict): those on its ledger project (or a project aliased to it) and
+    those its name wrote (the review's actor, LEDGER_ACTOR or DCH_SESSION, is the reviewing session's name)."""
     mine = [w for w in workers if w[1] in paths]
     cwd = next((mains[p][3]["cwd"] for p in paths if mains[p][3]["cwd"]), None)
     proj = project_of(name, cwd, led) if paths else None
-    p = led.get(proj, {"closed": {}, "reviews": []})
+    p = led.get(proj, {"closed": {}})
     return {"name": name, "found": bool(paths), "ledger_project": proj, "points": [(lab(a), t, x) for a, t, x in pts],
             "spend_usd": {"main": sum(mains[q][1] for q in paths), "workers": sum(w[5] for w in mine)},
             "output": {"entries_closed": {(proj, i) for i in p["closed"]}, "prs_merged": {u for v in p["closed"].values() for u in v}} if proj else None,
-            "workers": [(a[2] if a else tier_of(None, meta), 1, usd, {}) for _, _, meta, a, _, usd, _ in mine]
-            + [(t, 0, 0.0, {v: 1}) for t, v in p["reviews"]],
+            "workers": [(a[2] if a else tier_of(None, meta), 1, usd, {}) for _, _, meta, a, _, usd, _ in mine],
+            "reviews": {(n, t, v) for q, x in led.items() for n, t, v, who in x["reviews"]
+                        if who == name or proj and (x["alias_of"] or q) == proj},
             "waste": {"compactions": [g for q in paths for g in mains[q][3]["compactions"]],
                       "cache_expiry_rewrites_usd": sum(mains[q][3]["expiry_usd"] for q in paths),
                       "workers_over_200k": sum(1 for w in mine if w[6]["peak"] >= 200000),   # report.py's >=200k
@@ -180,9 +200,10 @@ def waste_usd(main_facts, workers):
             "ack_messages_usd": sum((m["ack_usd"] for m in main_facts), 0.0)}
 
 
-def total(ss):
+def total(ss, reviews=None):
     """session() rows summed into the output shape. A PR url counts once; a session without a ledger project adds
-    nothing to output, which is null when none has one."""
+    nothing to output, which is null when none has one. A review verdict counts once (its event id); `reviews` replaces
+    the sessions' own (the overview passes every verdict in the window)."""
     day, hour, acct = defaultdict(float), defaultdict(float), defaultdict(float)
     pts = [x for s in ss for x in s["points"]]
     for a, t, p in pts:
@@ -199,7 +220,8 @@ def total(ss):
             "output": {"entries_closed": closed, "prs_merged": len(set().union(*(o["prs_merged"] for o in out))),
                        "points_per_closed_entry": pts_total / closed if closed else None} if out else
                       dict.fromkeys(("entries_closed", "prs_merged", "points_per_closed_entry")),
-            "workers": tiers(w for s in ss for w in s["workers"]),
+            "workers": tiers([w for s in ss for w in s["workers"]] + [(t, 0, 0.0, {v: 1}) for _, t, v in
+                             (set().union(*(s["reviews"] for s in ss)) if reviews is None else reviews)]),
             "waste": waste_total([s["waste"] for s in ss])}
 
 
@@ -290,7 +312,7 @@ def stats(groups, start, end, mains, workers, rows, led, known, small, defects=(
     lost = {"compactions": [], "cache_expiry_rewrites_usd": 0.0, "ack_messages": 0,
             "workers_over_200k": sum(1 for w in orphans if w[6]["peak"] >= 200000)} | waste_usd([], orphans)
     return rounded({"schema": 1, "window": {"since": iso(start), "until": iso(end)},
-                    "totals": {**total([r[x] for x in sorted(active)]),
+                    "totals": {**total([r[x] for x in sorted(active)], {(n, t, v) for x in led.values() for n, t, v, _ in x["reviews"]}),
                                "defects": defect_count(proj(r), proj(x for x in r if x.endswith("-qa")), defects)},
                     "groups": [{"name": g, "members": ms, "totals": total([r[x] for x in ms]),
                                 **qa_return(ms, r, week, defects)} for g, ms in groups],
@@ -322,7 +344,7 @@ def selftest():
     assert [x["totals"]["points"]["total"] for x in g] == [2, 1] and d["totals"]["spend_usd"]["main"] == 4   # b once
     assert d["ungrouped"] == ["d"] and not s["nobody"]["found"] and s["nobody"]["output"]["entries_closed"] is None
     assert not re.search(r"@|key-9", json.dumps(d)) and "unlabeled-1" in s["d"]["points"]["by_account"], "labels only"
-    o = lambda *ids: {"name": "", "points": [], "spend_usd": {"main": 0, "workers": 0}, "workers": [],
+    o = lambda *ids: {"name": "", "points": [], "spend_usd": {"main": 0, "workers": 0}, "workers": [], "reviews": set(),
                       "waste": {"compactions": [], "cache_expiry_rewrites_usd": 0, "workers_over_200k": 0, "ack_messages": 0,
                                 "compactions_usd": 0, "workers_over_200k_usd": 0, "ack_messages_usd": 0},
                       "output": {"entries_closed": {("p", i) for i in ids}, "prs_merged": set()}}

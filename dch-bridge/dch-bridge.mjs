@@ -1,14 +1,16 @@
 #!/usr/bin/env node
-// The Prosper Agent Kit's `dch-bridge` piece: a silent status line. Claude Code runs it through the kit runner, so
-// KIT_STATE_DIR names the kit's state folder. It prints nothing, so Claude Code draws no status row. It runs as the
-// status line only because that is what Claude Code re-runs on every render of every session: each run pushes the
-// session's PRs to dch and keeps their state fresh (prs.mjs).
+// The Prosper Agent Kit's `dch-bridge` piece: Claude Code's status line. Claude Code runs it through the kit runner, so
+// KIT_STATE_DIR names the kit's state folder. It prints one line: the model and effort as text, then an icon and a
+// number each for the session's open PRs, open questions and schedules (statusLine below). It runs as the status line
+// also because that is what Claude Code re-runs on every render of every session: each run pushes the session's PRs to
+// dch and keeps their state fresh (prs.mjs).
 import { spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isatty } from 'node:tty';
 import { kitStateDir } from './lib/config-dir.mjs';
 import { load, prMeta, refreshIfStale } from './prs.mjs';
+import { xrayCounts } from './xray.mjs';
 
 /* ---------- dch session meta ----------
  * Pushes the open PRs and merged total to dch, which shows them for this
@@ -21,7 +23,7 @@ import { load, prMeta, refreshIfStale } from './prs.mjs';
  * `<kit state>/hud/meta-<sid>.sent` ("<DCH_SESSION>\n<json>", mtime = push time),
  * since every render is a fresh process. The render never waits on dch, and a
  * dch without --meta just fails out of sight. Never throws, never prints —
- * every session's statusline runs through here.
+ * every session's statusline runs through here (statusLine below prints the line).
  */
 const META_MAX = 16_000; // dch rejects > 16384 bytes
 const META_TOKENS = 1024; // and > 1024 JSON tokens: every object, array, key and value is one
@@ -60,13 +62,39 @@ function pushMeta(sid, state) {
   }
 }
 
-// The session id: the env var is this process's own; Claude Code's stdin payload is the fallback for one that
-// does not set it. A TTY means a person ran this by hand, so stdin is not read.
-let sid = process.env.CLAUDE_CODE_SESSION_ID;
-if (!sid) {
-  try { if (!isatty(0)) sid = JSON.parse(readFileSync(0, 'utf8'))?.session_id; } catch { /* empty or not JSON */ }
+/* ---------- the line ----------
+ * "<model> <effort>" as dim text, then for open PRs, open questions and schedules a coloured Nerd Font glyph and the
+ * number, in that order, no labels; a count of 0 or unknown is left out. The glyphs stand in for Prosper's SF Symbols
+ * (arrow.triangle.pull, questionmark.bubble, clock.arrow.circlepath) and the colours are Prosper's default theme blue
+ * (#21CCFF), the questions orange (#FF9433) and indigo (#5D81FF). Every part ends with an SGR reset.
+ */
+const DIM = '\x1b[2m', RESET = '\x1b[0m';
+const fg = (r, g, b) => `\x1b[38;2;${r};${g};${b}m`;
+const COUNTS = [
+  ['prs', '\u{f407}', fg(33, 204, 255)], // nf-oct-git_pull_request
+  ['questions', '\u{f0186}', fg(255, 148, 51)], // nf-md-comment_question_outline: Prosper's questionmark.bubble
+  ['schedules', '\u{f1da}', fg(93, 129, 255)], // nf-fa-history (clock with a circling arrow)
+];
+const text = (v) => (typeof v === 'string' ? v.replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim().slice(0, 60) : '');
+function statusLine(input, counts) {
+  const words = [text(input?.model?.display_name), text(input?.effort?.level)].filter(Boolean).join(' ');
+  const parts = words ? [`${DIM}${words}${RESET}`] : [];
+  for (const [k, glyph, colour] of COUNTS) {
+    if (Number.isSafeInteger(counts[k]) && counts[k] > 0) parts.push(`${colour}${glyph} ${counts[k]}${RESET}`);
+  }
+  return parts.join(' ');
 }
+
+// Claude Code's stdin payload (model, effort, session_id). A TTY means a person ran this by hand, so stdin is not read.
+let input = {};
+try { if (!isatty(0)) input = JSON.parse(readFileSync(0, 'utf8')) ?? {}; } catch { /* empty or not JSON */ }
+// The session id: the env var is this process's own; the stdin payload is the fallback for one that does not set it.
+const sid = process.env.CLAUDE_CODE_SESSION_ID || input?.session_id;
 // One state read serves both jobs; load() returns an empty state for a missing or invalid sid.
 const state = load(sid);
 pushMeta(sid, state);
 refreshIfStale(sid, state);
+try {
+  const line = statusLine(input, { prs: prMeta(state).open_total, ...xrayCounts(sid, process.env.DCH_SESSION) });
+  if (line) process.stdout.write(`${line}\n`);
+} catch { /* never an error on the status line */ }
