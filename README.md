@@ -36,7 +36,7 @@ The main session only supervises: it hands out work, reviews it, unblocks it, ke
 
 #### Workers
 
-Eight agent files with model, effort and tools fixed, because the Agent tool has no effort setting of its own.
+Six agent files with model, effort and tools fixed, because the Agent tool has no effort setting of its own.
 
 | Worker | Used for |
 |---|---|
@@ -45,8 +45,9 @@ Eight agent files with model, effort and tools fixed, because the Agent tool has
 | `worker-opus-medium` | the default for anything harder |
 | `worker-opus-low` | single-file work too hard for Sonnet |
 | `worker-opus-high` | the redo after a failed review, never a first pick |
-| `worker-opus-xhigh` / `-max` | rarely: an extreme, critical entry |
 
+- **Opt-in:** `worker-opus-xhigh` and `worker-opus-max` are not installed (unused for the whole worker trial). They are in
+  the kit's `agents-optional/` folder; copy one into `~/.claude/agents/` to use it.
 - **Escalation:** a failed Sonnet review goes to `worker-opus-medium`, not to Sonnet at a higher effort.
 - **Short runs:** a worker aims to finish in about 60 tool calls. Past that it writes down what is done and what
   remains, and a fresh worker carries on.
@@ -258,7 +259,7 @@ Everything reads only.
 | Piece | What it adds |
 |---|---|
 | `rules` | one import line in `~/.claude/CLAUDE.md` that loads the kit's `CLAUDE.md`, then your `local.md` |
-| `workers`, `workers-rules` | the eight named worker agents, and the rules for picking one |
+| `workers`, `workers-rules` | the six named worker agents, and the rules for picking one |
 | `worker-rules-hook` | a `SubagentStart` hook that hands your `worker-rules.md`, or the kit's lean-code rules, to every subagent |
 | `lean-code-rules` | the same lean-code rules for your own sessions |
 | `prod-change-rules` | a risk label, a rollback plan and a backup for medium- and high-risk changes that reach production (low risk needs nothing); `pr-watch.sh` never merges a high-risk PR and asks for the operator |

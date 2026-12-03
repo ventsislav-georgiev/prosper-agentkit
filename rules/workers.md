@@ -1,7 +1,7 @@
 # Named workers
 
-This kit installs eight worker agents: `worker-haiku`, `worker-sonnet-low`, `worker-sonnet-medium` and
-`worker-opus-low`, `-medium`, `-high`, `-xhigh` and `-max`. Each is the general-purpose agent with its model, effort
+This kit installs six worker agents: `worker-haiku`, `worker-sonnet-low`, `worker-sonnet-medium` and
+`worker-opus-low`, `-medium` and `-high`. Each is the general-purpose agent with its model, effort
 and tools pinned in its frontmatter (`worker-haiku` is read-only).
 
 - When you hand work to a subagent, spawn one of these by name. Do not use the general-purpose agent: the Agent call
@@ -12,7 +12,6 @@ and tools pinned in its frontmatter (`worker-haiku` is read-only).
   - `worker-opus-medium`: the default for everything harder (multi-file changes, debugging with an unknown cause).
   - `worker-opus-low`: single-file, fully specified work that is too hard for Sonnet.
   - `worker-opus-high`: the redo after a `medium` worker's review failed, never a first pick.
-  - `worker-opus-xhigh` / `worker-opus-max`: only an extreme, critical entry; slow and token-heavy.
 - Give the worker everything it needs in the prompt: it does not see this conversation. Name the kit's bin folder
   as `KIT_BIN={{kit_bin}}`: the agent files call the kit's tools through `$KIT_BIN`.
 - When your session's memory is a composed folder (`~/.claude/memory-sessions/<name>/`), name it as

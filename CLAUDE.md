@@ -209,8 +209,8 @@ reprioritised, and every one stays planned and pending until it is done.
     multi-file changes and debugging included (it costs about 70% of `high`); `low` only when the
     entry is single-file, fully specified and its diff is checkable at a glance; `high` is the redo
     after a `medium` worker's review failed, with the critique and a sharper prompt, never a first
-    pick; `xhigh` / `max` only for an extreme, critical entry — rare, slow and token-heavy, never a
-    first pick. A failed tier is recorded by the `--verdict fail` review event (its `--tier`).
+    pick. There is no tier above `high` by default (`xhigh` and `max` are opt-in: the kit's
+    `agents-optional/` folder). A failed tier is recorded by the `--verdict fail` review event (its `--tier`).
   - Splitting the task beats raising effort when the entry is doing two things.
 - Every dispatch appends a note to the entry:
   `todo.py append <project> <id> 'worker spawned via Agent, subagent_type: worker-<model>-<effort>

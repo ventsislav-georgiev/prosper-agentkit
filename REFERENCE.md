@@ -201,11 +201,15 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   `settings-recommended.example.json` into the kit's config folder once. They are examples only: the guards read
   `removeguard.conf` and `prodguard.conf` (and `autologin` reads `autologin.toml`), never the examples, and nothing reads the settings example (see
   Recommended settings below).
-- `workers`: installs eight agent files into `~/.claude/agents/`: `worker-haiku.md` (read-only), `worker-sonnet-low.md`,
-  `worker-sonnet-medium.md` and `worker-opus-low.md`, `-medium`, `-high`, `-xhigh` and `-max`. Each is the
+- `workers`: installs six agent files into `~/.claude/agents/`: `worker-haiku.md` (read-only), `worker-sonnet-low.md`,
+  `worker-sonnet-medium.md` and `worker-opus-low.md`, `-medium` and `-high`. Each is the
   general-purpose agent with its model, effort and tools pinned. They run without the CLAUDE.md files and call the
   kit's tools as `$KIT_BIN/<tool>`; the prompt that spawns one names the folder (`KIT_BIN=<path>`). If a file of the same
   name is already there and the kit did not write it, it is left alone and the piece reports it as refused.
+- `agents-optional/` (no piece, nothing installs it): `worker-opus-xhigh.md` and `worker-opus-max.md`. They were in
+  `workers` until 0.4.16 and went unused for the whole worker trial. To opt in, copy one into `~/.claude/agents/` yourself
+  after updating to 0.4.16; from then on the kit never writes or removes a copy you made. An install that had them
+  from an earlier version loses them at the next apply, unless you edited one (an edited agent file is kept).
 - `workers-rules`: instruction text that tells Claude to hand work to those named workers and how to pick a tier.
   Needs `workers`: switching `workers` off switches this off too.
 - `prosper-rules`: instruction text for Prosper's control CLI, `ProsperApp ctl` (the binary inside Prosper.app): run
