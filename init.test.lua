@@ -219,4 +219,24 @@ do
         .. "stats_refresh:overview stats_copy:overview", "overview actions")
 end
 
+-- 11. #2395 prs_refresh: the button's JSON runs prs-refresh with checked argv; anything else is declined, nothing run.
+do
+    local host, env = setup{}
+    local argv, opts
+    host.process.run = function(o) argv, opts = o.argv, o; return { ok = true, status = 0, stdout = '{"found":1,"open":1}\n', stderr = "" } end
+    local PRS = HOME .. "/.config/prosper/kits/io.github.ventsislav-georgiev.prosper-agentkit/bin/prs-refresh"
+    h.eq(prs_refresh('{"session":"api","sid":"abc-1","transcript":"/Users/example/p/abc-1.jsonl"}'), '{"found":1,"open":1}', "stdout line")
+    h.eq(table.concat(argv, " "), PRS .. " --session api --sid abc-1 --transcript /Users/example/p/abc-1.jsonl", "argv")
+    h.eq(opts.timeout, 10, "timeout")
+    prs_refresh('{"session":"api","sid":"a/b","transcript":"rel.jsonl"}')
+    h.eq(table.concat(argv, " "), PRS .. " --session api", "a bad sid and transcript are left out")
+    argv = nil
+    for _, q in ipairs({ "", "api", "{}", '{"session":"-x"}', '{"session":"a b"}', '{"session":3}' }) do
+        h.eq(prs_refresh(q), nil, "declined: " .. q)
+    end
+    h.eq(argv, nil, "nothing run for a declined query")
+    host.process.run = function() return { ok = false, status = 66, stdout = "", stderr = "no Claude Code session known for api\n" } end
+    h.eq(prs_refresh('{"session":"api"}'), "failed: no Claude Code session known for api", "failure line")
+end
+
 print("init.test.lua: all passed")

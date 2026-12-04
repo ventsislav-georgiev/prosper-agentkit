@@ -1,0 +1,9 @@
+#!/bin/sh
+# prs-refresh --session <dch session> [--sid <id>] [--transcript <path>]: re-reads the session's pull requests now, adds
+# the ones its transcripts show opened that the prs-hook missed, and pushes them to dch (dch-bridge/refresh.mjs).
+# Prosper's X-ray PRs tab runs it through the kit's prs.refresh command, whose PATH is /usr/bin:/bin:/usr/sbin:/sbin;
+# node, gh and dch are looked for after it where Prosper itself looks for them.
+# shortcut: a node, gh or dch only on a version manager's PATH is not found from Prosper; upgrade to a recorded PATH if one is reported.
+PATH=$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin
+export PATH
+exec node "${0%/*}/../../dch-bridge/dch-bridge.mjs" --refresh "$@"

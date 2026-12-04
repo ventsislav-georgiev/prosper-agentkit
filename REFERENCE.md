@@ -197,6 +197,20 @@ piece: you can switch any piece off on the install sheet and keep the rest.
 - `prs-hook`: a `PostToolUse` hook for `Bash` that feeds `dch-bridge`. When a `gh pr create` command
   finishes, each pull request URL (https, any host, then owner, repo, `pull` and the number) it printed is added to the
   session's list; anything else adds nothing. It never blocks and prints nothing. Needs `dch-bridge`. A session with no kit PR state takes its list once from the pre-kit HUD file (`~/.claude/hud/prs-<session>.json`) and never changes that file.
+  It also fires for the calls a subagent makes, under the main session's id, so a PR a worker opens is caught too.
+  When a `gh pr create` call shows no pull request URL (`| tail -2` cut it off, or it went to a file), the hook asks
+  `gh pr view` in the background for the open pull request of its head branch (`--head`/`-H`, else the branch checked
+  out where it ran, the last `cd /abs/path &&` before it counting) in its repo (`-R`/`--repo`, else the one gh infers there).
+  It cannot see a `gh pr create` run in the background or inside a script under another name; the Refresh button below finds those it can.
+- `prs-tools`: `prs-refresh --session <dch session> [--sid <id>] [--transcript <path>]`, the X-ray PRs tab's Refresh
+  button in Prosper (the kit's `prs.refresh` command runs it, so the button needs System Access for the kit). In one
+  run of at most about 7 s (inside the host's 10 s process cap) it adds the pull requests the session's transcript and
+  its subagents' transcripts (`<transcript dir>/<sid>/subagents/*.jsonl`, the newest 100; the last 8 MiB of each) show
+  a `gh pr create` printed, asks `gh` about every open one now, and pushes the list to dch at once, so `checked`
+  moves. A PR found this way is
+  listed once `gh` says it is open; one already merged or closed is never added or counted. Without `--sid` the
+  session id is the one last pushed under that dch session; without `--transcript` it is looked up in
+  `$CLAUDE_CONFIG_DIR/projects`. Needs `dch-bridge`.
 - `guard-examples`: copies `removeguard.conf.example`, `prodguard.conf.example`, `autologin.toml.example` and
   `settings-recommended.example.json` into the kit's config folder once. They are examples only: the guards read
   `removeguard.conf` and `prodguard.conf` (and `autologin` reads `autologin.toml`), never the examples, and nothing reads the settings example (see

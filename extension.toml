@@ -3,7 +3,7 @@ id          = "io.github.ventsislav-georgiev.prosper-agentkit"
 name        = "prosper-agentkit"
 title       = "Prosper Agent Kit"
 description = "Guard hooks, safe defaults and named workers for Claude Code."
-version     = "0.4.17"
+version     = "0.4.18"
 author      = "Ventsislav Georgiev"
 license     = "MIT"
 
@@ -24,6 +24,17 @@ mode            = "view"
 icon            = "chart.xyaxis.line"
 keywords        = ["ledger", "stats", "velocity", "todo", "metrics"]
 launches_window = true
+
+# #2395: the X-ray PRs tab's Refresh button. Prosper shows the button only while a live extension has this command id,
+# and runs it with the query {"session": <dch session>, "sid": <Claude session id>, "transcript": <path>} (JSON; sid
+# and transcript optional). It runs the prs-tools piece's prs-refresh, so it needs System Access for the kit and that
+# piece on. Any other query (a launcher run) is declined.
+[[contributes.commands]]
+id          = "prs.refresh"
+title       = "Refresh Pull Requests"
+description = "Re-read a session's pull requests now and add the ones it opened that were missed (X-ray PRs tab)."
+mode        = "no-view"
+icon        = "arrow.clockwise"
 
 [contributes.kit]
 schema   = 1
@@ -169,6 +180,13 @@ id          = "dch-bridge"
 kind        = "statusline"
 run         = "dch-bridge/dch-bridge.mjs"
 interpreter = "node"
+
+# #2395: prs-refresh, the PRs tab's Refresh button (the prs.refresh command runs it from the kit's bin folder)
+[[contributes.kit.pieces]]
+id    = "prs-tools"
+kind  = "tools"
+dir   = "tools/prs"
+needs = ["dch-bridge"]
 
 [[contributes.kit.pieces]]
 id      = "prs-hook"

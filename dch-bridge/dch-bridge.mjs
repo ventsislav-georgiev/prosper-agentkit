@@ -4,6 +4,8 @@
 // number each for the session's open PRs, open questions and schedules (statusLine below). It runs as the status line
 // also because that is what Claude Code re-runs on every render of every session: each run pushes the session's PRs to
 // dch and keeps their state fresh (prs.mjs).
+// `dch-bridge.mjs --refresh --session <dch session> [--sid <id>] [--transcript <path>]` is the other entry: the X-ray
+// PRs tab's Refresh button (kit command prs.refresh, through the prs-refresh tool). It runs once and exits (refresh.mjs).
 import { spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -30,10 +32,11 @@ const META_TOKENS = 1024; // and > 1024 JSON tokens: every object, array, key an
 const tokens = (v) => 1 + (Array.isArray(v) ? v.reduce((n, x) => n + tokens(x), 0)
   : v && typeof v === 'object' ? Object.values(v).reduce((n, x) => n + 1 + tokens(x), 0) : 0);
 const META_REPUSH_MS = 30_000;
-function pushMeta(sid, state) {
+// `dch` and `force` are the Refresh button's (refresh.mjs): its own session argument, and a push even when the same
+// content went out under 30 s ago.
+function pushMeta(sid, state, dch = process.env.DCH_SESSION, force = false) {
   let tmp;
   try {
-    const dch = process.env.DCH_SESSION;
     if (!dch || typeof sid !== 'string' || !/^[0-9A-Za-z-]{1,64}$/.test(sid)) return;
     const body = { prs: prMeta(state) };
     let json = JSON.stringify(body);
@@ -45,7 +48,7 @@ function pushMeta(sid, state) {
     // another dch session has nothing there yet.
     const sent = `${dch}\n${json}`;
     const file = join(kitStateDir(), 'hud', `meta-${sid}.sent`);
-    try {
+    if (!force) try {
       const age = Date.now() - statSync(file).mtimeMs;
       if (age >= 0 && age < META_REPUSH_MS && readFileSync(file, 'utf8') === sent) return;
     } catch { /* never sent */ }
@@ -85,16 +88,21 @@ function statusLine(input, counts) {
   return parts.join(' ');
 }
 
-// Claude Code's stdin payload (model, effort, session_id). A TTY means a person ran this by hand, so stdin is not read.
-let input = {};
-try { if (!isatty(0)) input = JSON.parse(readFileSync(0, 'utf8')) ?? {}; } catch { /* empty or not JSON */ }
-// The session id: the env var is this process's own; the stdin payload is the fallback for one that does not set it.
-const sid = process.env.CLAUDE_CODE_SESSION_ID || input?.session_id;
-// One state read serves both jobs; load() returns an empty state for a missing or invalid sid.
-const state = load(sid);
-pushMeta(sid, state);
-refreshIfStale(sid, state);
-try {
-  const line = statusLine(input, { prs: prMeta(state).open_total, ...xrayCounts(sid, process.env.DCH_SESSION) });
-  if (line) process.stdout.write(`${line}\n`);
-} catch { /* never an error on the status line */ }
+if (process.argv[2] === '--refresh') {
+  const { main } = await import('./refresh.mjs');
+  process.exitCode = main(process.argv.slice(3), pushMeta);
+} else {
+  // Claude Code's stdin payload (model, effort, session_id). A TTY means a person ran this by hand, so stdin is not read.
+  let input = {};
+  try { if (!isatty(0)) input = JSON.parse(readFileSync(0, 'utf8')) ?? {}; } catch { /* empty or not JSON */ }
+  // The session id: the env var is this process's own; the stdin payload is the fallback for one that does not set it.
+  const sid = process.env.CLAUDE_CODE_SESSION_ID || input?.session_id;
+  // One state read serves both jobs; load() returns an empty state for a missing or invalid sid.
+  const state = load(sid);
+  pushMeta(sid, state);
+  refreshIfStale(sid, state);
+  try {
+    const line = statusLine(input, { prs: prMeta(state).open_total, ...xrayCounts(sid, process.env.DCH_SESSION) });
+    if (line) process.stdout.write(`${line}\n`);
+  } catch { /* never an error on the status line */ }
+}

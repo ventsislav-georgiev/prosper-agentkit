@@ -6,6 +6,7 @@
 //   `prs.mjs refresh <sid>`  — asks gh for each open PR's state, moves merged
 //                              ones into the counter; spawned detached by the status line
 //   import { load, prMeta, refreshIfStale } — the dch meta push and the refresh trigger, never block
+//   import { add, refresh } — the Refresh button's pass (refresh.mjs), which adds the PRs it found in the transcripts
 //
 // State never leaves <kit state>/hud/prs-<sid>.json, so it is per session by
 // construction — no shared-file race like the OMC stdin cache has.
@@ -146,7 +147,7 @@ const GONE = /Could not resolve to a (Repository|PullRequest)/;
 export function prMeta(state) {
   const open = (state.open && !Array.isArray(state.open) ? Object.entries(state.open) : [])
     .map(([url, pr]) => [parseUrl(url), url, pr])
-    .filter(([m]) => m);
+    .filter(([m, , pr]) => m && pr?.found !== true); // #2395: a found PR shows once gh said it is open
   return {
     open_total: open.length, // every open PR, while the list is capped at 50 and trimmed to dch's size caps
     // epoch seconds of the last successful gh status read; left out when there never was one
@@ -167,19 +168,27 @@ export function parseUrl(url) {
   return m ? { host: m[1], repo: `${m[2]}/${m[3]}`, num: Number(m[4]) } : null;
 }
 
-function add(sid, urls) {
+// `found`: the URLs come from a transcript scan (refresh.mjs), not a hook that saw the PR opened just now. A found PR
+// is hidden (prMeta) until gh says it is open, and a found one that is merged or closed is never counted: it may be
+// an old PR counted before mergedUrls existed, so counting it could double the total.
+export function add(sid, urls, found = false) {
   const state = load(sid);
   state.open ??= {};
   for (const url of urls) {
     const pr = parseUrl(url); // anything but a PR URL is refused: no flag, no escape reaches gh or the state
-    // Already tracked, or already counted as merged — re-adding would double it.
-    if (pr && !state.open[url] && !(state.mergedUrls ?? []).includes(url)) state.open[url] = { repo: pr.repo, num: pr.num };
+    // Already tracked, or already counted as merged (or a found one already seen closed) — re-adding would double it.
+    if (pr && !state.open[url] && !(state.mergedUrls ?? []).includes(url)) {
+      state.open[url] = found ? { repo: pr.repo, num: pr.num, found: true } : { repo: pr.repo, num: pr.num };
+    }
   }
   state.checkedAt = 0; // force the next status line run to fetch titles
   save(sid, state);
 }
 
-function refresh(sid) {
+// `deadline` (epoch ms, the Refresh button's pass): no gh call starts after it and none outlives it; a PR left
+// unread counts as a failed read. `force`: a pass with nothing to read and no failure is still a status read, so the
+// button's `checked` moves for a session with no open PR.
+export function refresh(sid, { deadline = Infinity, force = false } = {}) {
   const state = load(sid);
   state.open ??= {};
   state.mergedUrls ??= [];
@@ -187,6 +196,8 @@ function refresh(sid) {
   for (const [url, pr] of Object.entries(state.open)) {
     const ref = parseUrl(url);
     if (!ref) { delete state.open[url]; continue; } // a state file edited by hand: never handed to gh
+    const left = deadline - Date.now();
+    if (left < 1000) { failed = true; continue; } // under a second left: no call that would be cut off
     let info;
     try {
       // argv only: host, owner, name and number are separate args; parseUrl guarantees none starts with "-".
@@ -194,7 +205,7 @@ function refresh(sid) {
       const [owner, name] = ref.repo.split('/');
       const out = JSON.parse(execFileSync('gh', ['api', 'graphql', '--hostname', ref.host, '-f', `query=${QUERY}`,
         '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${ref.num}`], {
-        encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'pipe'],
+        encoding: 'utf8', timeout: Math.min(15_000, left), stdio: ['ignore', 'pipe', 'pipe'],
       }));
       if (out.errors?.some((x) => GONE.test(String(x?.message)))) { delete state.open[url]; continue; }
       info = out.data?.repository?.pullRequest;
@@ -210,13 +221,17 @@ function refresh(sid) {
       if (!info) { failed = true; continue; }
     }
     reads++;
-    if (info.state === 'MERGED') {
+    if (pr?.found === true && (info.state === 'MERGED' || info.state === 'CLOSED')) {
+      state.mergedUrls.push(url); // never counted (see add), and never added again by the next scan
+      delete state.open[url];
+    } else if (info.state === 'MERGED') {
       state.merged = (state.merged ?? 0) + 1;
       state.mergedUrls.push(url);
       delete state.open[url];
     } else if (info.state === 'CLOSED') {
       delete state.open[url]; // closed unmerged is not an achievement, just drop it
     } else {
+      delete pr.found; // gh says open: listed from now on
       pr.title = clean(info.title);
       for (const k of ['ci', 'review', ...COUNTS, 'approvers', 'draft', 'mergeable', 'autoMerge']) delete pr[k];
       Object.assign(pr, statusFrom(info));
@@ -224,7 +239,7 @@ function refresh(sid) {
   }
   state.checkedAt = Date.now(); // the attempt, success or not: it only paces the next try
   // statusAt is the last pass in which gh answered for every PR; a failed or empty pass leaves it alone, so it never overstates freshness
-  if (reads && !failed) state.statusAt = Date.now();
+  if ((reads || force) && !failed) state.statusAt = Date.now();
   save(sid, state);
 }
 

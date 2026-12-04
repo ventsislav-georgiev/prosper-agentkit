@@ -299,4 +299,28 @@ function stats_settings()
     return screen(last, "overview")
 end
 
+-- #2395: the X-ray PRs tab's Refresh button. `query` is Prosper's JSON {session, sid?, transcript?}; anything else
+-- (a launcher run) is declined with nil. Runs prs-refresh (prs-tools piece) through the kit's bin folder; the result is
+-- its one stdout line, or "failed: <why>". Prosper ignores the text: the list moves through the dch meta.
+local function prs_refresh_path() return home() .. "/.config/prosper/kits/" .. EXT_ID .. "/bin/prs-refresh" end
+local function id_ok(s, pat) return type(s) == "string" and #s >= 1 and #s <= 64 and s:match(pat) ~= nil end
+function prs_refresh(query)
+    local q = type(query) == "string" and host.json.decode(query) or nil
+    if type(q) ~= "table" or not id_ok(q.session, "^[%w][%w._-]*$") then return nil end
+    local argv = { prs_refresh_path(), "--session", q.session }
+    if id_ok(q.sid, "^[%w-]+$") then argv[#argv + 1] = "--sid"; argv[#argv + 1] = q.sid end
+    local t = q.transcript
+    if type(t) == "string" and t:sub(1, 1) == "/" and t:sub(-6) == ".jsonl" and not t:find("[%z\n\r]") then
+        argv[#argv + 1] = "--transcript"; argv[#argv + 1] = t
+    end
+    local r = host.process.run{ argv = argv, timeout = 10, max_bytes = 65536 }   -- the host caps process.run at 10 s
+    if r.error then return "failed: " .. tostring(r.error) end
+    if r.timed_out then return "failed: timed out after 10 s" end
+    if not r.ok then
+        local l = first_line(r.stderr)
+        return "failed: " .. (l ~= "" and l or ("exit " .. tostring(r.status)))
+    end
+    return (first_line(r.stdout))
+end
+
 return {}
