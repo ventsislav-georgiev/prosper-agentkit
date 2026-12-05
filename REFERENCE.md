@@ -199,8 +199,11 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   session's list; anything else adds nothing. It never blocks and prints nothing. Needs `dch-bridge`. A session with no kit PR state takes its list once from the pre-kit HUD file (`~/.claude/hud/prs-<session>.json`) and never changes that file.
   It also fires for the calls a subagent makes, under the main session's id, so a PR a worker opens is caught too.
   When a `gh pr create` call shows no pull request URL (`| tail -2` cut it off, or it went to a file), the hook asks
-  `gh pr view` in the background for the open pull request of its head branch (`--head`/`-H`, else the branch checked
-  out where it ran, the last `cd /abs/path &&` before it counting) in its repo (`-R`/`--repo`, else the one gh infers there).
+  `gh pr view` in the background for the open pull request of its head branch (`--head`/`-H`, glued `-HX` included,
+  else the branch checked out where it ran, each plain `cd <dir> &&` or `;` before it counting, a relative one too) in
+  its repo (`-R`/`--repo`, `OWNER/REPO` or `HOST/OWNER/REPO`, else the one gh infers there); an all-digit head is a
+  branch, looked up with `gh pr list --head`. Only a real `gh pr create` command counts: a line that only mentions it
+  (`echo gh pr create`, a quoted string, a comment) and `--help` do nothing.
   It cannot see a `gh pr create` run in the background or inside a script under another name; the Refresh button below finds those it can.
 - `prs-tools`: `prs-refresh --session <dch session> [--sid <id>] [--transcript <path>]`, the X-ray PRs tab's Refresh
   button in Prosper (the kit's `prs.refresh` command runs it, so the button needs System Access for the kit). In one
@@ -210,7 +213,12 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   moves. A PR found this way is
   listed once `gh` says it is open; one already merged or closed is never added or counted. Without `--sid` the
   session id is the one last pushed under that dch session; without `--transcript` it is looked up in
-  `$CLAUDE_CONFIG_DIR/projects`. Needs `dch-bridge`.
+  `$CLAUDE_CONFIG_DIR/projects`. A `--transcript` must be an absolute
+  `<config>/projects/<project>/<name>.jsonl` path as given (under any Claude config folder; symlinked folders on the
+  way are fine), and when it exists, a regular file whose real name ends in `.jsonl`; anything else fails. One not
+  written yet (a new session) has nothing to scan, and the open PRs are still asked about and pushed. A `cd ~user`
+  before the create is not followed, here or in `prs-add`. A create whose
+  output lost its URL is resolved by the same rules as the `prs-add` hook. Needs `dch-bridge`.
 - `guard-examples`: copies `removeguard.conf.example`, `prodguard.conf.example`, `autologin.toml.example` and
   `settings-recommended.example.json` into the kit's config folder once. They are examples only: the guards read
   `removeguard.conf` and `prodguard.conf` (and `autologin` reads `autologin.toml`), never the examples, and nothing reads the settings example (see

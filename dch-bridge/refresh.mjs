@@ -2,17 +2,24 @@
 //   --session <dch session>   required: the dch session the meta goes to
 //   --sid <id>                the Claude Code session id; else the newest <kit state>/hud/meta-<sid>.sent whose first
 //                             line (the DCH_SESSION it was pushed under) is the session
-//   --transcript <path>       the session's transcript; else <claude config>/projects/*/<sid>.jsonl
+//   --transcript <path>       the session's transcript: the path as given (normalized) must be absolute
+//                             <any folder>/projects/<project>/<name>.jsonl (a session with its own CLAUDE_CONFIG_DIR
+//                             keeps it under that folder, which this process is not told; symlinked folders on the way
+//                             are fine); if it exists it must be (symlinks followed) a regular file whose real name
+//                             ends in .jsonl; if it does not exist yet (a new session) there is no transcript to scan
+//                             and the open PRs' read and the push still run; else <claude config>/projects/*/<sid>.jsonl
 // It (a) finds the PR URLs the prs-hook missed: Bash calls in the transcript and its subagents' transcripts
 // (<transcript dir>/<sid>/subagents/*.jsonl) whose command holds `gh pr create` and whose result printed a pull URL
 // (prs.mjs parseUrl, the hook's rule), (b) asks gh about every open PR now, whatever the state's age, and (c) pushes the
 // meta at once. #2398: a `gh pr create` result with no pull URL (`| tail -2` cut it off) is resolved by its head
-// branch the way the prs-hook does (target() below; `gh pr view <head> --json url,state`, open ones only) and added the same way. Bounded: the last TAIL_BYTES of each transcript, the MAX_SUBAGENTS newest subagent files, and
+// branch the way the prs-hook does (target() below; `gh pr view <head> --json url,state`, or for an all-digit head
+// `gh pr list --head <head> --state open --limit 1 --json url,state`; open ones only) and added the same way. Bounded: the last TAIL_BYTES of each transcript, the MAX_SUBAGENTS newest subagent files, and
 // BUDGET_MS in all (gh calls stop at the deadline; the PRs left unread stay as they were).
 // Prints one JSON line {"found":n,"open":n}. Exit 0; 64 bad arguments; 66 no session id known for the session.
 import { execFileSync } from 'node:child_process';
-import { closeSync, openSync, readdirSync, readSync, statSync, readFileSync, fstatSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { closeSync, openSync, readdirSync, readSync, statSync, readFileSync, fstatSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { getClaudeConfigDir, kitStateDir } from './lib/config-dir.mjs';
 import { add, load, parseUrl, prMeta, refresh } from './prs.mjs';
 
@@ -22,12 +29,17 @@ const BUDGET_MS = 7_000;   // QA v1216 K1: Prosper caps process.run at 10 s from
 const DCH = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/; // never starts with "-": it goes into dch's argv
 const SID = /^[0-9A-Za-z-]{1,64}$/;
 const HEAD = /^(?!-)[A-Za-z0-9._/-]{1,200}$/;
-const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const REPO = /^(?!-)([A-Za-z0-9.-]+\/)?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/; // [HOST/]OWNER/REPO
 const OPS = /^[();<>|&]+$/;
+const SEP = /^[();&|]+$/; // a run of only these ends a command; a redirect (> <) ends the flags but not the command
+const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const VALUE_FLAGS = new Set(['--title', '-t', '--body', '-b', '--base', '-B', '--label', '-l', '--assignee', '-a', '--reviewer',
+  '-r', '--milestone', '-m', '--project', '-p', '--body-file', '-F', '--template', '-T']);
 const MAX_MISSES = 5;
 
 // A shell command as words and operator runs, quotes removed (shlex with punctuation_chars, as kit/hooks/prs-add.py
-// reads it). null on an unclosed quote.
+// reads it): an unquoted newline is a `;`, a comment (# at a word's start) is dropped, a backslash-newline is a space.
+// null on an unclosed quote.
 export function words(cmd) {
   const out = [];
   let w = null, op = '';
@@ -35,7 +47,10 @@ export function words(cmd) {
   for (let i = 0; i < cmd.length; i++) {
     const c = cmd[i];
     if ('();<>|&'.includes(c)) { if (w !== null) { out.push(w); w = null; } op += c; continue; }
+    if (c === '#' && w === null && !/[<>]$/.test(op)) { while (i + 1 < cmd.length && cmd[i + 1] !== '\n') i++; continue; }
     if (op) { out.push(op); op = ''; }
+    if (c === '\n') { flush(); out.push(';'); continue; }
+    if (c === '\\' && cmd[i + 1] === '\n') { flush(); i++; continue; }
     if (/\s/.test(c)) { flush(); continue; }
     w ??= '';
     if (c === "'") { const j = cmd.indexOf("'", i + 1); if (j < 0) return null; w += cmd.slice(i + 1, j); i = j; }
@@ -52,22 +67,56 @@ export function words(cmd) {
 }
 
 // {head, repo, dir} for the first `gh pr create` in a command (head '' = dir's branch), or null when it cannot be
-// resolved safely: the prs-hook's target(), same rows (tests/prs-hook.test.sh, tests/dch-bridge/refresh.test.mjs).
+// resolved safely: the prs-hook's target(), same rules (its docstring; rows in tests/prs-hook.test.sh and
+// tests/dch-bridge/refresh.test.mjs). What is understood, and nothing more:
+// - the command: `gh pr create` (gh by any path) as the first word of a command, that is at the start of the text or
+//   after a newline, `;`, `&&`, `||`, `|`, `&` or `(`, after any leading VAR=value words. A line that only mentions it
+//   (`echo gh pr create`, a quoted string, a comment) and `--help`/`-h` among its flags give null. Wrappers (sudo, env,
+//   time, xargs, bash -c, `gh -R x pr create`) and shell keywords (`then`, `do`) are not understood.
+// - its flags, up to the first newline, `;`, `&&`, `||`, `|` or redirect: `--head X`, `--head=X`, `-H X`, `-HX` (an
+//   `owner:` prefix dropped; the value is always a branch, even when all digits) and `--repo OWNER/REPO`, `--repo
+//   HOST/OWNER/REPO`, the `=` form, `-R X`, `-RX`. A value of --title/--body/--base/... is skipped, never read as a flag.
+// - the directory: each `cd <dir>` command (one plain argument, ended by `&&` or `;`) before it, a relative <dir> taken
+//   from cwd (or the previous cd); cwd only when there is no cd. A cd in ( ) counts like any other. Any other cd
+//   (`cd -`, `cd a || ...`, `cd $X`) gives null.
 export function target(command, cwd) {
   const t = words(command);
   if (!t) return null;
-  const at = t.findIndex((x, i) => basename(x) === 'gh' && t[i + 1] === 'pr' && t[i + 2] === 'create');
+  let dir = cwd, at = -1, start = true;
+  for (let i = 0; i < t.length && at < 0; i++) {
+    const x = t[i];
+    if (SEP.test(x)) start = true;
+    else if (OPS.test(x)) start = false;
+    else if (start && ASSIGN.test(x)) { /* VAR=value before the command word */ }
+    else if (start && basename(x) === 'gh' && t[i + 1] === 'pr' && t[i + 2] === 'create') at = i;
+    else if (start && x === 'cd') {
+      let j = i + 1;
+      while (j < t.length && !OPS.test(t[j])) j++;
+      if (j !== i + 2 || t[i + 1].startsWith('-') || j >= t.length || !['&&', ';'].includes(t[j])) return null;
+      let arg = t[i + 1];
+      if (arg === '~' || arg.startsWith('~/')) arg = homedir() + arg.slice(1);
+      else if (arg.startsWith('~')) return null; // ~user: node has no other user's home; prs-add.py refuses it too
+      if (!isAbsolute(arg)) {
+        if (typeof dir !== 'string' || !isAbsolute(dir)) return null;
+        arg = resolve(dir, arg);
+      }
+      dir = normalize(arg);
+      i = j - 1;
+      start = false;
+    } else start = false;
+  }
   if (at < 0) return null;
-  let dir = cwd;
-  for (let i = 0; i < at - 2; i++) if (t[i] === 'cd' && ['&&', ';'].includes(t[i + 2])) dir = t[i + 1].startsWith('/') ? t[i + 1] : cwd;
   let head = '', repo = '';
   for (let i = at + 3; i < t.length && !OPS.test(t[i]);) {
     const x = t[i];
-    let v;
-    if (['--head', '-H', '--repo', '-R'].includes(x)) { v = t[i + 1] ?? ''; i += 2; }
-    else if (x.startsWith('--head=') || x.startsWith('--repo=')) { v = x.slice(x.indexOf('=') + 1); i += 1; }
+    if (x === '--help' || x === '-h') return null;
+    if (VALUE_FLAGS.has(x)) { i += 2; continue; }
+    let k, v;
+    if (['--head', '-H', '--repo', '-R'].includes(x)) { k = x; v = t[i + 1] ?? ''; i += 2; }
+    else if (x.startsWith('--head=') || x.startsWith('--repo=')) { k = x.slice(0, x.indexOf('=')); v = x.slice(x.indexOf('=') + 1); i += 1; }
+    else if ((x.startsWith('-H') || x.startsWith('-R')) && !x.startsWith('--')) { k = x.slice(0, 2); v = x.slice(2); i += 1; }
     else { i += 1; continue; }
-    if (x.startsWith('--head') || x === '-H') {
+    if (k === '--head' || k === '-H') {
       head = v.includes(':') ? v.slice(v.indexOf(':') + 1) : v;
       if (!HEAD.test(head)) return null;
     } else if (!REPO.test(v)) return null;
@@ -82,11 +131,30 @@ function resolveHead({ head, repo, dir }, left) {
   try {
     if (!head) head = execFileSync('git', ['-C', dir, 'branch', '--show-current'], { encoding: 'utf8', timeout: Math.min(3000, left), stdio: ['ignore', 'pipe', 'ignore'] }).trim();
     if (!HEAD.test(head)) return null;
-    const pr = JSON.parse(execFileSync('gh', ['pr', 'view', head, ...(repo ? ['-R', repo] : []), '--json', 'url,state'], {
+    // all digits: `pr view` would read a PR number, so ask the list for that head branch (its first entry)
+    const digits = /^[0-9]+$/.test(head);
+    const ask = digits ? ['pr', 'list', '--head', head, '--state', 'open', '--limit', '1'] : ['pr', 'view', head];
+    let pr = JSON.parse(execFileSync('gh', [...ask, ...(repo ? ['-R', repo] : []), '--json', 'url,state'], {
       cwd: dir, encoding: 'utf8', timeout: Math.min(5000, left), stdio: ['ignore', 'pipe', 'ignore'],
     }));
+    if (digits && Array.isArray(pr)) pr = pr[0];
     return pr?.state === 'OPEN' && typeof pr.url === 'string' && parseUrl(pr.url) ? pr.url : null;
   } catch { return null; }
+}
+
+// null unless the path as given (normalized) is absolute …/projects/<project>/<name>.jsonl (Claude Code's transcript
+// layout under any config folder; symlinked folders on the way are fine) with no "..". Then: the real path when it
+// exists as (symlinks followed) a regular file whose real name ends in .jsonl; the normalized path when it does not
+// exist (ENOENT: a new session's transcript, not written yet; tail() then fails and the scan skips it); else null.
+export function confined(p) {
+  const n = normalize(p);
+  const name = basename(n);
+  if (!isAbsolute(n) || n.split('/').includes('..') || name.length <= 6 || !name.endsWith('.jsonl')
+      || basename(dirname(dirname(n))) !== 'projects') return null;
+  try {
+    const r = realpathSync(n);
+    return r.endsWith('.jsonl') && statSync(r).isFile() ? r : null;
+  } catch (e) { return e?.code === 'ENOENT' ? n : null; }
 }
 
 // The last `max` bytes of a file as text, from the first whole line in them.
@@ -194,6 +262,10 @@ export function main(argv, push) {
     process.stderr.write('usage: dch-bridge.mjs --refresh --session <dch session> [--sid <id>] [--transcript </abs/path.jsonl>]\n');
     return 64;
   }
+  if (o.transcript !== undefined) {
+    o.transcript = confined(o.transcript);
+    if (!o.transcript) { process.stderr.write('transcript is not /<abs>/projects/<project>/<name>.jsonl, or it exists and is not a regular .jsonl file\n'); return 64; }
+  }
   const sid = o.sid ?? sidOf(o.session);
   if (!sid) { process.stderr.write(`no Claude Code session known for ${o.session}\n`); return 66; }
   const found = [], misses = [];
@@ -211,7 +283,8 @@ export function main(argv, push) {
     const u = resolveHead(m, left);
     if (u && !found.includes(u)) found.push(u);
   }
-  // newest first: the PRs opened last are the likeliest open, and gh reads them before the deadline
+  // reversed: the head-resolved PRs (found last) go in first, then the transcripts' PRs, each group newest first, so the
+  // PRs opened last (the likeliest open) are the ones gh reads before the deadline (refresh() reads in insertion order)
   if (found.length) add(sid, found.reverse(), true);
   refresh(sid, { deadline, force: true });
   const state = load(sid);
