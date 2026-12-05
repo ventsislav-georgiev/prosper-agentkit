@@ -9,14 +9,24 @@ on stdin. Any host passes, so GitHub Enterprise works. Anything else adds nothin
 script) is resolved by its head branch instead. What is understood, and nothing more:
 - the command: `gh pr create` (gh by any path) as the first word of a command, that is at the start of the text or
   after a newline, `;`, `&&`, `||`, `|`, `&` or `(`, after any leading VAR=value words. A line that only mentions it
-  (`echo gh pr create`, a quoted string, a comment) and `--help`/`-h` anywhere in its words do nothing. Wrappers
-  (sudo, env, time, xargs, bash -c, `gh -R x pr create`) and shell keywords (`then`, `do`) are not understood.
-- its flags, up to the first newline, `;`, `&&`, `||`, `|` or redirect: `--head X`, `--head=X`, `-H X`, `-HX` (an
+  (`echo gh pr create`, a quoted string, a comment) and `--help`/`-h` anywhere in its words do nothing. Only unquoted,
+  unescaped ( ) ; & | < > are operators: a quoted or backslash-escaped one (`echo "&&"`, `echo ")"`, `\\;`) is a word
+  character, which a cd folder keeps (`cd "a(b)"`) and a head or repo refuses. Wrappers (sudo, env, time, xargs,
+  bash -c, `gh -R x pr create`) and shell keywords (`then`, `do`) are not understood.
+- its flags, up to the first newline, `;`, `&&`, `||`, `|`, `(` or `)`: `--head X`, `--head=X`, `-H X`, `-HX` (an
   `owner:` prefix dropped; the value is always a branch, even when all digits) and `--repo OWNER/REPO`, `--repo
-  HOST/OWNER/REPO`, the `=` form, `-R X`, `-RX`. A value of --title/--body/--base/... is skipped, never read as a flag.
-- the directory: each `cd <dir>` command (one plain argument, ended by `&&` or `;`) before it, a relative <dir> taken
-  from the event's cwd (or the previous cd); the event's cwd only when there is no cd. A cd in ( ) counts like any
-  other. Any other cd (`cd -`, `cd a || ...`, `cd $X`) leaves it unresolved.
+  HOST/OWNER/REPO`, the `=` form, `-R X`, `-RX`, and a cluster of the booleans d f w e ending in a value letter (`-dH X`,
+  `-dHX`, `-eH X`; another letter in a cluster leaves it unresolved). A value of --title/--body/--recover/... is skipped,
+  never read as a flag. A redirect and its target (`> f`, `>f`, `>>`, `<`, `2>`, `&>`, `2>&1`, `>|`, `<<EOF`, `<<<`) are
+  skipped; any other operator among them (`>(`) leaves it unresolved, and so does what gh itself refuses: a word that
+  is neither a flag nor a flag's value (gh pr create takes no arguments), or a value flag with no word after it.
+- heredocs: the lines after a line with `<<WORD`, `<<-WORD` (leading tabs stripped), `<<'WORD'` or `<<"WORD"` (several
+  in order), up to the line that is WORD, are data, never commands; an unterminated one makes the rest data. The opener
+  line is a command. `<<<` is a here-string, not a heredoc.
+- the directory: each `cd <dir>` command (one plain argument, ended by `&&`, `;` or a subshell's `)`) before it, a
+  relative <dir> taken from the event's cwd (or the previous cd); the event's cwd only when there is no cd. A cd inside
+  ( ) counts up to its matching ) only; a ) with no ( leaves it unresolved. Any other cd (`cd -`, `cd a || ...`,
+  `cd $X`) leaves it unresolved.
 Else the branch checked out in that directory is used, and the repo is the one gh infers there. A detached child of
 this script (`--resolve`) asks `gh pr view <head> --json url,state` (`gh pr list --head <head>` for an all-digit head,
 which `pr view` would read as a PR number) and adds the URL if the PR is open, so the hook never waits on the network.
@@ -32,10 +42,22 @@ HEAD = re.compile(r"(?!-)[A-Za-z0-9._/-]{1,200}")
 REPO = re.compile(r"(?!-)([A-Za-z0-9.-]+/)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")  # [HOST/]OWNER/REPO
 CREATE = re.compile(r"(^|[\s;&|(/])gh\s+pr\s+create\b")  # gh run as a command, not `rg 'gh pr create'`
 OPS = set("();<>|&")
-SEP = set("();&|")  # a run of only these ends a command; a redirect (> <) ends the flags but not the command
+QUOTED = {c: chr(0xE000 + n) for n, c in enumerate("();<>|&")}  # a quoted or escaped operator character, in a word
+UNQUOTE = str.maketrans({v: k for k, v in QUOTED.items()})
+HEREDOC = re.compile(r"<<(-?)[ \t]*((?:[^\s;&|()<>'\"\\]|'[^']*'|\"[^\"]*\"|\\.)+)")  # <<WORD, <<-WORD, <<'WORD', <<"WORD"
+FD = re.compile(r"[0-9]+[<>]")
+REDIRECT = {"<", ">", ">>", ">|", "<>", ">&", "<&", "&>", "&>>", "<<", "<<<"}  # each takes the next word as its target
+CD_END = re.compile(r"(&&|;)\(*$|\)")  # what may follow `cd <dir>`: && or ; (a subshell may open), or the subshell's end
+BOOL_LETTERS, VALUE_LETTERS = set("dfwe"), set("HRBtbalmprFT")  # gh pr create's one-letter flags
+SEP = set("();&|")  # a run of only these ends a command (and gh's flags); a redirect (> <) does neither
 VALUE_FLAGS = {"--title", "-t", "--body", "-b", "--base", "-B", "--label", "-l", "--assignee", "-a", "--reviewer", "-r",
-               "--milestone", "-m", "--project", "-p", "--body-file", "-F", "--template", "-T"}
+               "--milestone", "-m", "--project", "-p", "--body-file", "-F", "--template", "-T", "--recover"}
 ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def op(t, chars=OPS):
+    """True for an operator run: unquoted operator characters only. An empty word ("" or '') is a word, never an op."""
+    return t != "" and set(t) <= chars
 PRS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "dch-bridge", "prs.mjs")
 
 
@@ -64,16 +86,33 @@ def urls(event):
     return found
 
 
+def heredoc_end(command, i, docs):
+    """The index of the last character of the heredoc bodies that follow the newline at i (len(command) - 1 when one is
+    unterminated: the rest is data)."""
+    for dash, word in docs:
+        while True:
+            if i + 1 >= len(command):
+                return len(command) - 1
+            e = command.find("\n", i + 1)
+            e = len(command) if e < 0 else e
+            line, i = command[i + 1:e], e
+            if (line.lstrip("\t") if dash else line) == word:
+                break
+    return i
+
+
 def words(command):
-    """The command's words as shlex reads them, a newline an unquoted `;`, comments and line continuations dropped."""
-    out, q, i = [], "", 0
+    """The command's words as shlex reads them, a newline an unquoted `;`, comments, line continuations, heredoc bodies
+    and the fd number of a redirect (`2>`) dropped. A quoted or escaped ( ) ; & | < > comes out as its QUOTED
+    stand-in, so only unquoted ones form operator tokens."""
+    out, q, i, docs = [], "", 0, []
     while i < len(command):
         c = command[i]
         if q:
-            out.append(c)
+            out.append(QUOTED.get(c, c))
             if c == "\\" and q == '"' and i + 1 < len(command):
                 i += 1
-                out.append(command[i])
+                out.append(QUOTED.get(command[i], command[i]))
             elif c == q:
                 q = ""
         elif c in "'\"":
@@ -83,10 +122,24 @@ def words(command):
             i += 1
             out.append(" ")
         elif c == "\\":
-            out.append(command[i:i + 2])
+            out.append(QUOTED[command[i + 1]] if command[i + 1:i + 2] in QUOTED else command[i:i + 2])
             i += 1
         elif c == "\n":
             out.append(" ; ")
+            if docs:
+                i, docs = heredoc_end(command, i, docs), []
+        elif command.startswith("<<<", i):
+            out.append("<<<")
+            i += 2
+        elif command.startswith("<<", i):
+            m = HEREDOC.match(command, i)
+            if not m:
+                raise ValueError("heredoc")
+            docs.append((m.group(1) == "-", re.sub(r"['\"\\]", "", m.group(2))))
+            out.append("<<")
+            i += 1
+        elif c.isdigit() and (not out or out[-1][-1:] in " \t;&|()") and FD.match(command, i):
+            out.append(" ")  # `2>x`: the fd number is not a word (a space, so shlex keeps `&& >x` two operators)
         elif c == "#" and (not out or out[-1] in " \t;&|("):
             while i + 1 < len(command) and command[i + 1] != "\n":
                 i += 1
@@ -106,26 +159,31 @@ def target(command, cwd):
         toks = words(command)
     except ValueError:
         return None
-    d, at, start, i = cwd, None, True, 0
+    d, at, start, i, outer = cwd, None, True, 0, []
     while i < len(toks) and at is None:
         t = toks[i]
-        if set(t) <= SEP:
-            start = True
-        elif set(t) <= OPS:
-            start = False
+        if op(t):
+            for c in t:  # a cd inside ( ) ends at its )
+                if c == "(":
+                    outer.append(d)
+                elif c == ")":
+                    if not outer:
+                        return None
+                    d = outer.pop()
+            start = op(t, SEP)
         elif start and ASSIGN.match(t):
             pass
         elif start and os.path.basename(t) == "gh" and toks[i + 1:i + 3] == ["pr", "create"]:
             at = i
         elif start and t == "cd":
             j = i + 1
-            while j < len(toks) and not set(toks[j]) <= OPS:
+            while j < len(toks) and not op(toks[j]):
                 j += 1
-            if j != i + 2 or toks[i + 1].startswith("-") or j >= len(toks) or toks[j] not in ("&&", ";"):
+            if j != i + 2 or toks[i + 1].startswith("-") or j >= len(toks) or not CD_END.match(toks[j]):
                 return None
             if toks[i + 1].startswith("~") and toks[i + 1] != "~" and not toks[i + 1].startswith("~/"):
                 return None  # ~user: refresh.mjs (node) cannot resolve another user's home, so both refuse it
-            arg = os.path.expanduser(toks[i + 1])
+            arg = os.path.expanduser(toks[i + 1].translate(UNQUOTE))
             if not os.path.isabs(arg):
                 if not isinstance(d, str) or not os.path.isabs(d):
                     return None
@@ -139,19 +197,42 @@ def target(command, cwd):
         return None
     head = repo = ""
     i = at + 3
-    while i < len(toks) and not set(toks[i]) <= OPS:
+    while i < len(toks) and not op(toks[i], SEP):
         t, nxt = toks[i], (toks[i + 1] if i + 1 < len(toks) else "")
+        if op(t):  # a redirect and its target are skipped; any other operator (`>(`) is not understood
+            if t not in REDIRECT or not nxt or op(nxt):
+                return None
+            i += 2
+            continue
         if t in ("--help", "-h"):
             return None
         if t in VALUE_FLAGS:
+            if i + 1 >= len(toks) or op(nxt):
+                return None  # `-t 2>x -H v`: the shell gives -t the word after the redirect; not understood
             i += 2
             continue
         if t in ("--head", "-H", "--repo", "-R"):
             k, v, i = t, nxt, i + 2
         elif t.startswith(("--head=", "--repo=")):
             k, v, i = t.split("=", 1)[0], t.split("=", 1)[1], i + 1
-        elif t.startswith(("-H", "-R")) and not t.startswith("--"):
-            k, v, i = t[:2], t[2:], i + 1
+        elif len(t) > 2 and t[0] == "-" and t[1] != "-":
+            # -HX, or a cluster -dH X / -dHX / -fwR X: booleans d f w, then one value letter whose value is the rest
+            n = 1
+            while n < len(t) and t[n] in BOOL_LETTERS:
+                n += 1
+            if n == len(t):
+                i += 1
+                continue
+            if t[n] not in VALUE_LETTERS:
+                return None
+            if not t[n + 1:] and (i + 1 >= len(toks) or op(nxt)):
+                return None  # `-dt 2>x`: as for a value flag above
+            k, v = "-" + t[n], t[n + 1:] or nxt
+            i += 1 if t[n + 1:] else 2
+            if k not in ("-H", "-R"):
+                continue
+        elif not t.startswith("-") or t == "-":
+            return None  # an argument: gh pr create takes none, so it fails
         else:
             i += 1
             continue

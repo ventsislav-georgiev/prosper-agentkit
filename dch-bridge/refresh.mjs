@@ -31,35 +31,68 @@ const SID = /^[0-9A-Za-z-]{1,64}$/;
 const HEAD = /^(?!-)[A-Za-z0-9._/-]{1,200}$/;
 const REPO = /^(?!-)([A-Za-z0-9.-]+\/)?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/; // [HOST/]OWNER/REPO
 const OPS = /^[();<>|&]+$/;
-const SEP = /^[();&|]+$/; // a run of only these ends a command; a redirect (> <) ends the flags but not the command
+const OP_CHARS = '();<>|&'; // a quoted or escaped one is a word character: its stand-in U+E000 + index (prs-add.py QUOTED)
+const quoted = (c) => (OP_CHARS.includes(c) ? String.fromCharCode(0xe000 + OP_CHARS.indexOf(c)) : c);
+const unquote = (w) => w.replace(/[\ue000-\ue006]/g, (c) => OP_CHARS[c.charCodeAt(0) - 0xe000]);
+const HEREDOC = /<<(-?)[ \t]*((?:[^\s;&|()<>'"\\]|'[^']*'|"[^"]*"|\\.)+)/y; // <<WORD, <<-WORD, <<'WORD', <<"WORD"
+const FD = /[0-9]+[<>]/y;
+const REDIRECT = new Set(['<', '>', '>>', '>|', '<>', '>&', '<&', '&>', '&>>', '<<', '<<<']); // each takes the next word
+const CD_END = /^(?:(?:&&|;)\(*$|\))/; // what may follow `cd <dir>`: && or ; (a subshell may open), or the subshell's end
+const BOOL_LETTERS = 'dfwe', VALUE_LETTERS = 'HRBtbalmprFT'; // gh pr create's one-letter flags
+const SEP = /^[();&|]+$/; // a run of only these ends a command (and gh's flags); a redirect (> <) does neither
 const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const VALUE_FLAGS = new Set(['--title', '-t', '--body', '-b', '--base', '-B', '--label', '-l', '--assignee', '-a', '--reviewer',
-  '-r', '--milestone', '-m', '--project', '-p', '--body-file', '-F', '--template', '-T']);
+  '-r', '--milestone', '-m', '--project', '-p', '--body-file', '-F', '--template', '-T', '--recover']);
 const MAX_MISSES = 5;
 
 // A shell command as words and operator runs, quotes removed (shlex with punctuation_chars, as kit/hooks/prs-add.py
-// reads it): an unquoted newline is a `;`, a comment (# at a word's start) is dropped, a backslash-newline is a space.
-// null on an unclosed quote.
+// reads it): an unquoted newline is a `;`, a comment (# at a word's start) is dropped, a backslash-newline is a space,
+// heredoc bodies and the fd number of a redirect (`2>`) are dropped. null on an unclosed quote or an unread heredoc opener.
+// A quoted or escaped ( ) ; & | < > comes out as its quoted() stand-in, so only unquoted ones form operator runs.
 export function words(cmd) {
   const out = [];
-  let w = null, op = '';
+  let w = null, op = '', docs = [];
   const flush = () => { if (w !== null) out.push(w); if (op) out.push(op); w = null; op = ''; };
   for (let i = 0; i < cmd.length; i++) {
     const c = cmd[i];
+    if (cmd.startsWith('<<<', i)) { if (w !== null) { out.push(w); w = null; } op += '<<<'; i += 2; continue; }
+    if (cmd.startsWith('<<', i)) {
+      HEREDOC.lastIndex = i;
+      const m = HEREDOC.exec(cmd);
+      if (!m) return null;
+      docs.push([m[1] === '-', m[2].replace(/['"\\]/g, '')]);
+      if (w !== null) { out.push(w); w = null; }
+      op += '<<'; i += 1; continue;
+    }
     if ('();<>|&'.includes(c)) { if (w !== null) { out.push(w); w = null; } op += c; continue; }
     if (c === '#' && w === null && !/[<>]$/.test(op)) { while (i + 1 < cmd.length && cmd[i + 1] !== '\n') i++; continue; }
     if (op) { out.push(op); op = ''; }
-    if (c === '\n') { flush(); out.push(';'); continue; }
+    if (/[0-9]/.test(c) && w === null && (i === 0 || /[ \t\n;&|()]/.test(cmd[i - 1])) && (FD.lastIndex = i, FD.test(cmd))) continue; // `2>x`: the fd number is not a word
+    if (c === '\n') {
+      flush(); out.push(';');
+      for (const [dash, word] of docs) { // the heredoc bodies after this line are data; unterminated: the rest is
+        for (;;) {
+          if (i + 1 >= cmd.length) { i = cmd.length - 1; break; }
+          let e = cmd.indexOf('\n', i + 1);
+          if (e < 0) e = cmd.length;
+          const line = cmd.slice(i + 1, e);
+          i = e;
+          if ((dash ? line.replace(/^\t+/, '') : line) === word) break;
+        }
+      }
+      docs = [];
+      continue;
+    }
     if (c === '\\' && cmd[i + 1] === '\n') { flush(); i++; continue; }
     if (/\s/.test(c)) { flush(); continue; }
     w ??= '';
-    if (c === "'") { const j = cmd.indexOf("'", i + 1); if (j < 0) return null; w += cmd.slice(i + 1, j); i = j; }
+    if (c === "'") { const j = cmd.indexOf("'", i + 1); if (j < 0) return null; w += [...cmd.slice(i + 1, j)].map(quoted).join(''); i = j; }
     else if (c === '"') {
       let j = i + 1;
-      for (; j < cmd.length && cmd[j] !== '"'; j++) w += cmd[j] === '\\' && '\\"$`'.includes(cmd[j + 1] ?? '') ? cmd[++j] : cmd[j];
+      for (; j < cmd.length && cmd[j] !== '"'; j++) w += cmd[j] === '\\' && '\\"$`'.includes(cmd[j + 1] ?? '') ? cmd[++j] : quoted(cmd[j]);
       if (j >= cmd.length) return null;
       i = j;
-    } else if (c === '\\') { if (i + 1 < cmd.length) w += cmd[++i]; }
+    } else if (c === '\\') { if (i + 1 < cmd.length) w += quoted(cmd[++i]); }
     else w += c;
   }
   flush();
@@ -72,28 +105,43 @@ export function words(cmd) {
 // - the command: `gh pr create` (gh by any path) as the first word of a command, that is at the start of the text or
 //   after a newline, `;`, `&&`, `||`, `|`, `&` or `(`, after any leading VAR=value words. A line that only mentions it
 //   (`echo gh pr create`, a quoted string, a comment) and `--help`/`-h` among its flags give null. Wrappers (sudo, env,
-//   time, xargs, bash -c, `gh -R x pr create`) and shell keywords (`then`, `do`) are not understood.
-// - its flags, up to the first newline, `;`, `&&`, `||`, `|` or redirect: `--head X`, `--head=X`, `-H X`, `-HX` (an
+//   time, xargs, bash -c, `gh -R x pr create`) and shell keywords (`then`, `do`) are not understood. Only unquoted,
+//   unescaped ( ) ; & | < > are operators: a quoted or backslash-escaped one (`echo "&&"`, `echo ")"`, `\;`) is a word
+//   character, which a cd folder keeps (`cd "a(b)"`) and a head or repo refuses.
+// - its flags, up to the first newline, `;`, `&&`, `||`, `|`, `(` or `)`: `--head X`, `--head=X`, `-H X`, `-HX` (an
 //   `owner:` prefix dropped; the value is always a branch, even when all digits) and `--repo OWNER/REPO`, `--repo
-//   HOST/OWNER/REPO`, the `=` form, `-R X`, `-RX`. A value of --title/--body/--base/... is skipped, never read as a flag.
-// - the directory: each `cd <dir>` command (one plain argument, ended by `&&` or `;`) before it, a relative <dir> taken
-//   from cwd (or the previous cd); cwd only when there is no cd. A cd in ( ) counts like any other. Any other cd
-//   (`cd -`, `cd a || ...`, `cd $X`) gives null.
+//   HOST/OWNER/REPO`, the `=` form, `-R X`, `-RX`, and a cluster of the booleans d f w e ending in a value letter (`-dH X`,
+//   `-dHX`, `-eH X`; another letter in a cluster gives null). A value of --title/--body/--recover/... is skipped, never
+//   read as a flag. A redirect and its target (`> f`, `>f`, `>>`, `<`, `2>`, `&>`, `2>&1`, `>|`, `<<EOF`, `<<<`) are
+//   skipped; any other operator among them (`>(`) gives null, and so does what gh itself refuses: a word that is
+//   neither a flag nor a flag's value (gh pr create takes no arguments), or a value flag with no word after it.
+// - heredocs: the lines after a line with `<<WORD`, `<<-WORD` (leading tabs stripped), `<<'WORD'` or `<<"WORD"` (several
+//   in order), up to the line that is WORD, are data, never commands; an unterminated one makes the rest data. The
+//   opener line is a command. `<<<` is a here-string, not a heredoc.
+// - the directory: each `cd <dir>` command (one plain argument, ended by `&&`, `;` or a subshell's `)`) before it, a
+//   relative <dir> taken from cwd (or the previous cd); cwd only when there is no cd. A cd inside ( ) counts up to its
+//   matching ) only; a ) with no ( gives null. Any other cd (`cd -`, `cd a || ...`, `cd $X`) gives null.
 export function target(command, cwd) {
   const t = words(command);
   if (!t) return null;
   let dir = cwd, at = -1, start = true;
+  const outer = [];
   for (let i = 0; i < t.length && at < 0; i++) {
     const x = t[i];
-    if (SEP.test(x)) start = true;
-    else if (OPS.test(x)) start = false;
+    if (OPS.test(x)) {
+      for (const c of x) { // a cd inside ( ) ends at its )
+        if (c === '(') outer.push(dir);
+        else if (c === ')') { if (!outer.length) return null; dir = outer.pop(); }
+      }
+      start = SEP.test(x);
+    }
     else if (start && ASSIGN.test(x)) { /* VAR=value before the command word */ }
     else if (start && basename(x) === 'gh' && t[i + 1] === 'pr' && t[i + 2] === 'create') at = i;
     else if (start && x === 'cd') {
       let j = i + 1;
       while (j < t.length && !OPS.test(t[j])) j++;
-      if (j !== i + 2 || t[i + 1].startsWith('-') || j >= t.length || !['&&', ';'].includes(t[j])) return null;
-      let arg = t[i + 1];
+      if (j !== i + 2 || t[i + 1].startsWith('-') || j >= t.length || !CD_END.test(t[j])) return null;
+      let arg = unquote(t[i + 1]);
       if (arg === '~' || arg.startsWith('~/')) arg = homedir() + arg.slice(1);
       else if (arg.startsWith('~')) return null; // ~user: node has no other user's home; prs-add.py refuses it too
       if (!isAbsolute(arg)) {
@@ -107,14 +155,27 @@ export function target(command, cwd) {
   }
   if (at < 0) return null;
   let head = '', repo = '';
-  for (let i = at + 3; i < t.length && !OPS.test(t[i]);) {
+  for (let i = at + 3; i < t.length && !SEP.test(t[i]);) {
     const x = t[i];
+    if (OPS.test(x)) { // a redirect and its target are skipped; any other operator (`>(`) is not understood
+      if (!REDIRECT.has(x) || t[i + 1] === undefined || t[i + 1] === '' || OPS.test(t[i + 1])) return null; // `> ""`: as prs-add.py
+      i += 2; continue;
+    }
     if (x === '--help' || x === '-h') return null;
-    if (VALUE_FLAGS.has(x)) { i += 2; continue; }
+    if (VALUE_FLAGS.has(x)) { if (t[i + 1] === undefined || OPS.test(t[i + 1])) return null; i += 2; continue; } // `-t 2>x -H v`: not understood
     let k, v;
     if (['--head', '-H', '--repo', '-R'].includes(x)) { k = x; v = t[i + 1] ?? ''; i += 2; }
     else if (x.startsWith('--head=') || x.startsWith('--repo=')) { k = x.slice(0, x.indexOf('=')); v = x.slice(x.indexOf('=') + 1); i += 1; }
-    else if ((x.startsWith('-H') || x.startsWith('-R')) && !x.startsWith('--')) { k = x.slice(0, 2); v = x.slice(2); i += 1; }
+    else if (x.length > 2 && x[0] === '-' && x[1] !== '-') {
+      // -HX, or a cluster -dH X / -dHX / -fwR X: booleans d f w, then one value letter whose value is the rest
+      let n = 1;
+      while (n < x.length && BOOL_LETTERS.includes(x[n])) n++;
+      if (n === x.length) { i += 1; continue; }
+      if (!VALUE_LETTERS.includes(x[n])) return null;
+      if (n + 1 === x.length && (t[i + 1] === undefined || OPS.test(t[i + 1]))) return null; // `-dt 2>x`: as above
+      k = '-' + x[n]; v = x.slice(n + 1) || (t[i + 1] ?? ''); i += x.slice(n + 1) ? 1 : 2;
+      if (k !== '-H' && k !== '-R') continue;
+    } else if (!x.startsWith('-') || x === '-') return null; // an argument: gh pr create takes none, so it fails
     else { i += 1; continue; }
     if (k === '--head' || k === '-H') {
       head = v.includes(':') ? v.slice(v.indexOf(':') + 1) : v;

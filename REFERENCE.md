@@ -203,7 +203,10 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   else the branch checked out where it ran, each plain `cd <dir> &&` or `;` before it counting, a relative one too) in
   its repo (`-R`/`--repo`, `OWNER/REPO` or `HOST/OWNER/REPO`, else the one gh infers there); an all-digit head is a
   branch, looked up with `gh pr list --head`. Only a real `gh pr create` command counts: a line that only mentions it
-  (`echo gh pr create`, a quoted string, a comment) and `--help` do nothing.
+  (`echo gh pr create`, a quoted string, a comment) and `--help` do nothing. Heredoc bodies are data, a `cd` inside
+  `( )` lasts until its `)`, redirects among the create's flags are skipped, and `-dH X`/`-fwR X` clusters are read;
+  only unquoted `( ) ; & | < >` are shell operators. A create gh itself would refuse (an extra argument, a value flag
+  with nothing after it) and any other form it does not understand resolve to nothing.
   It cannot see a `gh pr create` run in the background or inside a script under another name; the Refresh button below finds those it can.
 - `prs-tools`: `prs-refresh --session <dch session> [--sid <id>] [--transcript <path>]`, the X-ray PRs tab's Refresh
   button in Prosper (the kit's `prs.refresh` command runs it, so the button needs System Access for the kit). In one
