@@ -3,6 +3,7 @@
 # on infrastructure rather than on its own code. Exits once the PR is merged or closed.
 #
 # Usage: pr-watch.sh <pr-number|url> [owner/repo] [local-repo-dir]
+#        pr-watch.sh --detach <pr-number|url> [owner/repo] [local-repo-dir]
 #        pr-watch.sh --audit [owner]
 #
 # Exits 0 once merged or closed, 3 when the author owes the next action (named on the last line): new review comments,
@@ -11,9 +12,16 @@
 # migration(s)/, migrate/, prod/ or production/ folder) is never merged or armed: one "ask the operator:" line
 # names the checklist, merging stays off, and the watch goes on until the operator merges or closes it (exit 0).
 #
+# --detach starts the same watch in its own session (nohup, setsid, stdin from /dev/null), appending to
+# $KIT_STATE_DIR/pr-watch/<owner>/<repo>/<n>.log, prints the pid and the log path, and exits 0. It outlives the shell,
+# the Monitor and the session that started it, so a Monitor expiry never stops a merge: follow the log with
+# `tail -n +1 -F <log>`. A PR that already has a live watcher gets none; its log path is printed. Each detached run
+# starts a fresh log; the previous run's is kept as <log>.1.
+#
 # --audit lists your open PRs (under owner, or everywhere) that are draft, CHANGES_REQUESTED, hold unresolved threads,
-# are DIRTY or red, or have no live watcher (a running `pr-watch.sh <n> <owner/repo>` or `pr-watch.sh <url>`), one
-# line each with every reason. Exits 0 when nothing is owed, 3 otherwise, 1 when the query failed. Kills nothing.
+# are DIRTY or red, or have no live watcher (a running `pr-watch.sh <n> <owner/repo>` or `pr-watch.sh <url>`; a green
+# one with nothing else owed reads "green, unmerged, no live watcher": it would stall), one line each with every reason. Exits 0
+# when nothing is owed, 3 otherwise, 1 when the query failed. Kills nothing.
 #
 # Passing a local repo dir enables the last-resort retrigger: an empty commit pushed with plumbing,
 # which is the only retrigger that works when a provider outage killed the runs the merge gate
@@ -22,28 +30,37 @@
 # Needs gh, jq, curl. Kit settings ai_reviewer, ai_bounce_marker, actions_status_url (KIT_*; the unprefixed env names win).
 set -uo pipefail
 
+# "owner/repo#n pid" for each running watcher, by its argv: <n> <owner/repo>, or a PR url.
+live_watchers() {
+  ps -Ao pid,args 2>/dev/null | awk '{for (i = 2; i <= NF; i++) if ($i ~ /pr-watch\.sh$/) {
+      a = $(i + 1); b = $(i + 2)
+      if (match(a, /[^\/]+\/[^\/]+\/pull\/[0-9]+$/)) { split(substr(a, RSTART), p, "/"); print p[1] "/" p[2] "#" p[4], $1 }
+      else if (a ~ /^[0-9]+$/ && b ~ /\//) print b "#" a, $1
+      break }}'
+}
+
 audit() {
-  local owner="${1:-}" rows live url repo num reasons owed=0 total=0
+  local owner="${1:-}" rows live url repo num reasons green owed=0 total=0
   # One batched GraphQL search: every state the audit reads rides on the search nodes.
   rows=$(gh api graphql --paginate -f q="is:pr is:open author:@me archived:false${owner:+ user:$owner}" \
     -f query='query($q:String!,$endCursor:String){search(query:$q,type:ISSUE,first:50,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{... on PullRequest{url number isDraft mergeStateStatus reviewDecision repository{nameWithOwner} reviewThreads(first:100){nodes{isResolved}} commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}' |
-    jq -r '.data.search.nodes[] | select(.url) | [.url, .repository.nameWithOwner, (.number|tostring), ([
+    jq -r '.data.search.nodes[] | select(.url) | [.url, .repository.nameWithOwner, (.number|tostring),
+      (.mergeStateStatus == "CLEAN" and (.isDraft | not) and (.commits.nodes[0].commit.statusCheckRollup.state // "") == "SUCCESS" | tostring), ([
         (if .isDraft then "draft" else empty end),
         (if .reviewDecision == "CHANGES_REQUESTED" then "CHANGES_REQUESTED" else empty end),
         ([.reviewThreads.nodes[] | select(.isResolved | not)] | length | select(. > 0) | "\(.) unresolved thread(s)"),
         (if .mergeStateStatus == "DIRTY" then "DIRTY" else empty end),
         (if (.commits.nodes[0].commit.statusCheckRollup.state // "") | test("^(FAILURE|ERROR)$") then "red" else empty end)
       ] | join(", "))] | @tsv') || { echo "audit: the PR query failed; nothing was checked"; return 1; }
-  # owner/repo#n for each running watcher, by its argv: <n> <owner/repo>, or a PR url.
-  live=$(ps -Ao pid,args 2>/dev/null | awk '{for (i = 2; i <= NF; i++) if ($i ~ /pr-watch\.sh$/) {
-      a = $(i + 1); b = $(i + 2)
-      if (match(a, /[^\/]+\/[^\/]+\/pull\/[0-9]+$/)) { split(substr(a, RSTART), p, "/"); print p[1] "/" p[2] "#" p[4] }
-      else if (a ~ /^[0-9]+$/ && b ~ /\//) print b "#" a
-      break }}')
-  while IFS=$'\t' read -r url repo num reasons; do
+  live=$(live_watchers | awk '{print $1}')
+  while IFS=$'\t' read -r url repo num green reasons; do
     [[ -n "$url" ]] || continue
     total=$((total + 1))
-    grep -qxF "$repo#$num" <<<"$live" || reasons="${reasons:+$reasons, }no live watcher"
+    # A green PR with no watcher is the one nobody merges: it sits OPEN CLEAN until someone looks.
+    if ! grep -qxF "$repo#$num" <<<"$live"; then
+      [[ -z "$reasons" && "$green" == true ]] && reasons="green, unmerged, no live watcher" ||
+        reasons="${reasons:+$reasons, }no live watcher"
+    fi
     [[ -n "$reasons" ]] || continue
     owed=$((owed + 1))
     echo "$url  $reasons"
@@ -51,13 +68,56 @@ audit() {
   echo "audit: $owed of $total open PR(s) owe an action"
   [[ $owed -eq 0 ]] || return 3
 }
+
+# The merge decision lives in the watch, so the watch must not live in anything with a time cap: a Monitor's 30-minute
+# expiry once left a green PR unmerged for 6 hours. The child's argv is `pr-watch.sh <n> <owner/repo>`, the form
+# live_watchers and --audit match.
+# The detached watch's log: one per owner/repo/number under the kit's state folder.
+watch_log() { echo "${KIT_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/prosper-agentkit}/pr-watch/$1/$2.log"; }
+
+detach() {
+  local pr="${1:-}" repo="${2:-}" num key dir logf live pid self
+  num="${pr##*/}"
+  [[ "$pr" =~ ([^/]+/[^/]+)/pull/[0-9]+$ ]] && repo="${repo:-${BASH_REMATCH[1]}}"
+  [[ -n "$repo" ]] || repo=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null)
+  if [[ ! "$num" =~ ^[0-9]+$ || "$repo" != */* ]]; then
+    echo "usage: ${0##*/} --detach <pr-number|url> [owner/repo] [local-repo-dir] (no PR number or owner/repo resolved)" >&2
+    return 64
+  fi
+  key="$repo#$num"
+  logf=$(watch_log "$repo" "$num")
+  dir="${logf%/*}"
+  live=$(live_watchers | awk -v k="$key" '$1 == k {print $2; exit}')
+  if [[ -n "$live" ]]; then
+    echo "pr-watch: $key already has a live watcher (pid $live); none started"
+    echo "log: $logf"
+    return 0
+  fi
+  (umask 077 && mkdir -p "$dir") || return 1
+  self="$(cd "$(dirname "$0")" && pwd -P)/${0##*/}"
+  # A fresh log per run: a follower reads from line 1, so an old run's owed-action and "ended" lines must not be in it.
+  [[ -e "$logf" ]] && { mv -f "$logf" "$logf.1" || return 1; }
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) detached watch of $key starting" >>"$logf"
+  # nohup: no SIGHUP; setsid: its own session and process group, so nothing that kills the caller's group reaches it.
+  PR_WATCH_DETACHED=1 nohup perl -e 'use POSIX (); POSIX::setsid(); exec @ARGV or die "exec: $!\n"' \
+    /bin/bash "$self" "$num" "$repo" ${3:+"$3"} </dev/null >>"$logf" 2>&1 &
+  pid=$!
+  echo "pr-watch: $key watched detached (pid $pid)"
+  echo "log: $logf"
+}
+
 if [[ "${1:-}" == --audit ]]; then
   audit "${2:-}"
   exit
 fi
+if [[ "${1:-}" == --detach ]]; then
+  shift
+  detach "$@"
+  exit
+fi
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: ${0##*/} <pr-number|url> [owner/repo] [local-repo-dir] | --audit [owner]" >&2
+  echo "usage: ${0##*/} <pr-number|url> [owner/repo] [local-repo-dir] | --detach <pr> [owner/repo] [dir] | --audit [owner]" >&2
   exit 64
 fi
 PR="$1"
@@ -76,7 +136,7 @@ INTERVAL=${INTERVAL:-300}
 AUTOMERGE=${AUTOMERGE:-1}          # 0 to only watch, never merge
 MERGE_METHOD=${MERGE_METHOD:-squash}
 STUCK_POLLS=${STUCK_POLLS:-6}      # ~30 min at the default interval
-PR_WATCH_SETTLE=${PR_WATCH_SETTLE:-60} # seconds after first seeing a head sha before any merge
+PR_WATCH_SETTLE=${PR_WATCH_SETTLE:-60} # seconds after the head's push (its first check suite) before any merge
 [[ "$PR_WATCH_SETTLE" =~ ^[0-9]+$ ]] || PR_WATCH_SETTLE=60  # a non-number would read as 0 and drop the window
 ESCALATE_AFTER=${ESCALATE_AFTER:-2} # reruns per head sha before pushing an empty commit
 # The bot whose CHANGES_REQUESTED re-runs only on a push or a comment starting with `/ai-review`. A value that starts
@@ -364,13 +424,23 @@ mergeable_now() {
 # A push moves the head between the reads: CLEAN and `gh pr checks` can describe different heads, an old head's
 # list can still be served, and a fast check from another app can finish before CI has registered its own. So the
 # merge also needs, in one read, the head and its own rollup: the head the state line was read on, at least one
-# context on that exact commit, none pending or failed, and PR_WATCH_SETTLE seconds since this watch first saw it.
+# context on that exact commit, none pending or failed, and PR_WATCH_SETTLE seconds since GitHub received it: the
+# head's LATEST check-suite created_at (a sha pushed to another branch hours earlier carries old green suites, and
+# the PR's own must still register), or this watch's first sight of it while no suite exists. Read on every
+# mergeable poll, so a suite registered later moves it; a restarted watch never re-waits, its suites being old.
 # shortcut: the first 100 contexts only (`gh pr checks` still counts the rest as pending); page when a repo has more.
 head_checks_done() {
-  local age roll oid coid total pend failed
-  age=$(($(date +%s) - ${head_seen_at:-$(date +%s)}))
+  local age roll oid coid total pend failed pushed
+  pushed=$(gh api "repos/$REPO/commits/$sha/check-suites" --paginate 2>/dev/null |
+    jq -rs '[.[].check_suites[]?.created_at // empty | fromdateiso8601] | max // empty' 2>/dev/null)
+  [[ "$pushed" =~ ^[0-9]+$ ]] || pushed=""
+  age=$(($(date +%s) - ${pushed:-${head_seen_at:-$(date +%s)}}))
   if [[ $age -lt $PR_WATCH_SETTLE ]]; then
-    [[ "${settle_logged:-}" == "$sha" ]] || log "head ${sha:0:7} is ${age}s old: waiting for its checks"
+    if [[ -n "$pushed" ]]; then
+      [[ "${settle_logged:-}" == "$sha" ]] || log "head ${sha:0:7} pushed ${age}s ago: waiting for its checks"
+    else
+      [[ "${settle_logged:-}" == "$sha" ]] || log "head ${sha:0:7} is ${age}s old: waiting for its checks"
+    fi
     settle_logged="$sha"
     return 1
   fi
@@ -447,6 +517,25 @@ ready_step() {
 # enter the poll loop and never return.
 [[ -n "${PR_WATCH_NO_LOOP:-}" ]] && { return 0 2>/dev/null || exit 0; }
 
+if [[ -n "${PR_WATCH_DETACHED:-}" ]]; then
+  log "detached watch started (pid $$)"
+  # The log's last line says how the watch ended; on exit 3 the line above it is the next action.
+  # shellcheck disable=SC2154 # _rc is assigned inside the trap string
+  trap '_rc=$?; case $_rc in 0) log "detached watch ended, exit 0 (merged, closed or stopped)" ;;
+    3) log "detached watch ended, exit 3 (the line above is the next action)" ;; *) log "detached watch ended, exit $_rc" ;; esac' EXIT
+elif [[ "$REPO" == */* ]]; then
+  # A plain run (an old habit, a Monitor re-arm) must not kill the detached watch and then die at its own cap: it
+  # follows the detached watch's log instead, so the merge stays with the watch that has no cap. The detached pid is
+  # the last one its log names, still alive and still a pr-watch.sh of this PR.
+  _log=$(watch_log "$REPO" "$PR_NUM")
+  _pid=$(sed -n 's/.* detached watch started (pid \([0-9]*\))$/\1/p' "$_log" 2>/dev/null | tail -1)
+  if [[ -n "$_pid" ]] && kill -0 "$_pid" 2>/dev/null &&
+    [[ " $(ps -o args= -p "$_pid" 2>/dev/null) " =~ pr-watch\.sh\ $PR_NUM\  ]]; then
+    log "detached watcher live (pid $_pid), following its log: $_log"
+    exec tail -n +1 -F "$_log"
+  fi
+  unset _log _pid
+fi
 kill_duplicate_watchers
 
 prev=""

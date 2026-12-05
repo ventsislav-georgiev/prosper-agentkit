@@ -290,10 +290,24 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   with the `prod-change-rules` checklist, turns merging off and keeps watching, so the person's merge or close ends
   the watch with 0 and `--audit` sees a live watcher. A `risk:medium` label needs a `## Rollback` heading (up to three
   leading spaces) in the body (exit 3 without it) and logs a reminder to watch the rollout. A pull request with
-  neither is merged as before, with no extra line. Only the first 100 changed files are read.
+  neither is merged as before, with no extra line. Only the first 100 changed files are read. The settle window
+  (`PR_WATCH_SETTLE`, default 60 s) counts from the head's latest check suite (a sha pushed elsewhere earlier carries old suites; the pull
+  request's own must register too), or from the watch's first sight of the head while it has none, so a restarted
+  watch does not wait again.
+- `pr-watch.sh --detach <pr-number|url> [owner/repo] [local-repo-dir]`: the same watch started in its own session
+  (nohup, setsid, stdin from `/dev/null`), so it outlives the shell, the Monitor and the session that started it. It
+  appends to `$KIT_STATE_DIR/pr-watch/<owner>/<repo>/<n>.log` (folder 0700; without `KIT_STATE_DIR`,
+  `${XDG_DATA_HOME:-~/.local/share}/prosper-agentkit`), prints the pid and the log path, and exits 0. Each run starts a fresh log (the previous run's moves to `<n>.log.1`), so a
+  follower never shows an old run's end lines. A PR that already
+  has a live watcher gets none; its log path is printed. The log's last line says how the watch ended. A plain
+  `pr-watch.sh <n> <owner/repo>` run while that detached watch is live neither stops it nor watches: it logs
+  `detached watcher live (pid N), following its log: <log>` and becomes `tail -n +1 -F <log>`. This is how to
+  arm it: follow the log with a Monitor (`tail -n +1 -F <log>`) and re-arm only that tail when it expires; the merge
+  never depends on it.
 - `pr-watch.sh --audit [owner]`: one line per open pull request you authored (under `owner`, or everywhere) that is a
   draft, has changes requested or unresolved threads, is in conflict or red, or has no live watcher (no running
-  `pr-watch.sh <n> <owner/repo>` or `pr-watch.sh <url>`), with every reason; the last line is the count. Exits 0 when
+  `pr-watch.sh <n> <owner/repo>` or `pr-watch.sh <url>`), with every reason; a CLEAN, green PR owing nothing else reads
+  `green, unmerged, no live watcher` (nothing would merge it); the last line is the count. Exits 0 when
   nothing is owed, 3 otherwise, 1 when the query failed. It kills nothing.
 - `gh-run-watch.sh <run-id> [owner/repo]` or `gh-run-watch.sh --sha <sha> --workflow <name> [owner/repo]`: one
   GitHub Actions run to its end, with each job's result and the failed step names. The `--sha` form waits for the

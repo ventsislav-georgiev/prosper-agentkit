@@ -33,6 +33,9 @@ REFERENCE.md lists every script.
   watching with merging off until the operator merges or closes it: ask them (`todo.py ask`) with the checklist, and
   never arm or merge it yourself. A `risk:medium` PR with no `## Rollback` heading exits 3.
   `pr-watch.sh --audit [owner]` lists your open PRs that owe an action or have no live watcher.
+  Arm it with `pr-watch.sh --detach <pr> [owner/repo] [dir]`: the watch runs outside any Monitor (whose 30-minute cap
+  once stalled a green PR for hours) and prints its log path; then follow `tail -n +1 -F <log>` with a Monitor and
+  re-arm only that tail when it expires. The merge never depends on the Monitor.
 - `$KIT_BIN/gh-run-watch.sh <run-id> [owner/repo]`: one GitHub Actions run to its end.
 - `$KIT_BIN/k8s-deploy-watch.sh <context> <namespace> <deployment>`: a Deployment's ready/desired count.
 
@@ -42,11 +45,12 @@ Rules for monitoring anything, with or without these scripts:
 - Re-check watchers are alive every ~5 minutes and restart any that died; a dead monitor is the failure mode.
 - An unreachable backend is not a transition: go quiet, announce the recovery.
 - Open PRs ready for review, never `--draft`, other teams' repos included.
-- Every open PR you authored has a live `pr-watch.sh`: re-arm them after a restart or compaction, and run
+- Every open PR you authored has a live `pr-watch.sh --detach` watch (a second `--detach` finds the live one and
+  prints its log): re-arm them after a restart or compaction, and run
   `pr-watch.sh --audit` on every heartbeat tick and after a restart.
 - Resolve review findings yourself: fix, or decline with evidence, then resolve the thread. Never park a PR on an
   operator question while it has open threads.
-- A `pr-watch.sh` exit 3 is the next action, not a note. Never pipe a watcher through `tail`: a Monitor shows every line.
+- A `pr-watch.sh` exit 3 is the next action, not a note. Never cut a watcher's output with `tail -n`: a Monitor shows every line (`tail -n +1 -F <log>` shows them all).
 - Extend these scripts rather than writing one-off loops; a new kind of subject earns a new script next to them, documented in the kit's REFERENCE.md.
 
 # Todos — Session List + the Ledger Database
@@ -175,8 +179,8 @@ reprioritised, and every one stays planned and pending until it is done.
   the tier defaults to the entry's last dispatch, give `--tier <model>/<effort>` when the review
   covers another worker and `--tier main` for your own work. A conditional pass ("pass with
   required changes") is a fail;
-  when the deliverable is a PR, arm `pr-watch.sh` through the Monitor tool in the same action (a
-  worker’s backgrounded processes die when it reports; TaskStop the watcher on merge/close). Fail →
+  when the deliverable is a PR, arm `pr-watch.sh --detach` in the same action and follow its log with a Monitor (a
+  worker’s backgrounded processes die when it reports; the detached watch ends itself on merge/close, TaskStop the tail). Fail →
   entry stays IN PROGRESS; re-dispatch the same entry (after the `--verdict fail` review event; the new dispatch note names the new tier) with the critique, the missing evidence, and
   the narrowed search embedded in the prompt — to a fresh worker that reads the previous worker's
   deliverable file. SendMessage to the same worker only within 5 minutes of its report: its prompt
