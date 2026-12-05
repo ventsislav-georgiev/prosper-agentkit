@@ -12,10 +12,25 @@ NEW = os.path.expanduser(os.environ.get("PROSPER_CCPOOL_DIR", "").strip()) or ne
     os.path.join(_SUPPORT, "agentpool"))
 
 
-def small_accounts():
-    """Accounts on a smaller plan, left out of the account-week fit and totals: the kit setting spend_small_accounts
-    (KIT_SPEND_SMALL_ACCOUNTS, comma-separated labels), empty by default."""
-    return {a.strip() for a in os.environ.get("KIT_SPEND_SMALL_ACCOUNTS", "").split(",") if a.strip()}
+def seat_weights():
+    """{account label: its fraction of a full-size account-week}, from the kit setting spend_small_accounts
+    (KIT_SPEND_SMALL_ACCOUNTS): comma-separated entries, each `label` or `label=weight` (split on the last `=`). A bare
+    label, or weight 0, is left out of the account-week fit and totals; a weight in (0, 1] scales the account's
+    weekly-limit points to full-size points. An account not listed weighs 1. Exits with a message on a bad weight."""
+    out = {}
+    for e in os.environ.get("KIT_SPEND_SMALL_ACCOUNTS", "").split(","):
+        label, eq, w = e.rpartition("=") if "=" in e else (e, "", "0")
+        label = label.strip()
+        try:
+            v = float(w)
+        except ValueError:
+            v = None
+        if eq and (not label or v is None or not 0 <= v <= 1):
+            raise SystemExit(f"spend_small_accounts: {e.strip()!r} wants label=weight, the weight a number from 0 to 1 "
+                             "(the account's fraction of a full-size week; 0 or a bare label leaves it out)")
+        if label:
+            out[label] = v
+    return out
 
 
 def labels():
@@ -100,8 +115,15 @@ if __name__ == "__main__":
     assert r["acct"] == "acct-a" and r["conv"] == "s/a" and r["mv"] and r["st"] is None and not r["qc"] and r["att"] == 1
     assert r["usage"]["cache_creation_input_tokens"] == 9 and r["usage"]["cache_creation"]["ephemeral_1h_input_tokens"] == 5
     assert r["limits"]["seven_day"] == {"utilization": 0.07, "reset": 9}
-    os.environ["KIT_SPEND_SMALL_ACCOUNTS"] = " acct-b , ,acct-c"
-    assert small_accounts() == {"acct-b", "acct-c"}
+    os.environ["KIT_SPEND_SMALL_ACCOUNTS"] = " acct-b , ,acct-c, *Team Seat = 0.154,acct-d=0,x=y=0.5"
+    assert seat_weights() == {"acct-b": 0, "acct-c": 0, "*Team Seat": 0.154, "acct-d": 0, "x=y": 0.5}, seat_weights()
+    for bad in ("a=big", "a=1.5", "a=-0.1", "=0.5", "a=nan", "a="):
+        os.environ["KIT_SPEND_SMALL_ACCOUNTS"] = bad
+        try:
+            seat_weights()
+            raise AssertionError(f"accepted {bad!r}")
+        except SystemExit as x:
+            assert "label=weight" in str(x), x
     del os.environ["KIT_SPEND_SMALL_ACCOUNTS"]
-    assert small_accounts() == set()
+    assert seat_weights() == {}
     print("ccdata: checks passed")

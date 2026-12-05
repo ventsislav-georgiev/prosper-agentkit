@@ -172,7 +172,7 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   `workers_over_200k` (workers whose peak context reached 200k) and `workers_over_200k_usd` (the dollars of every worker
   call made at a context of 200k or more), `ack_messages` (peer messages that only thank or agree) and `ack_messages_usd`
   (the dollars of the first main call after each one); `unattributed.waste` covers workers whose main transcript is
-  gone; `capacity.projection` is per account {`label`, `projected_points_at_reset`, `exhausts_at`}: the last reading's
+  gone; `capacity.capacity_points` is the seat-weighted account-weeks x 100, exact (`account_weeks` is that count rounded, for readers of an int); `capacity.projection` is per account {`label`, `projected_points_at_reset`, `exhausts_at`}: the last reading's
   points over the time since the current reset week began, carried on linearly to the reset, and when that line
   crosses 100 (null if not before the reset; both null without a reset ahead); each account's measured weekly points
   are split over sessions by list-price weight, accounts by label only; the caller passes group membership each
@@ -347,8 +347,9 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   outage. `github_url` is the GitHub web address `slack-say.py` links pull requests to, and `github_owner` lets it
   link `repo#N` without an owner; `jira_url` and `jira_projects` (comma-separated keys) turn those Jira
   keys into links; `slack_header` is the message's first line.
-  `spend_small_accounts` (comma-separated labels) names the accounts on a smaller plan, which
-  `spend-report.py points` and `accounts` leave out of the account-week totals. `ledger_db` is the ledger file
+  `spend_small_accounts` (comma-separated) names the accounts on a smaller plan: `label=weight` (the account's fraction
+  of a full-size week, 0 to 1, e.g. `*Team=0.154`) counts its points at that weight in the full-size totals of
+  `spend-report.py points`, `accounts` and `stats`; a bare label leaves the account out of them. `ledger_db` is the ledger file
   `todo.py`, `memory.py` and the Ledger Stats view use (it reaches them as `KIT_LEDGER_DB`; `LEDGER_DB` in a shell
   still wins). All are empty or a plain default until you set them.
 - Switch off any piece you do not want on the install sheet; a piece that needs it goes off with it.

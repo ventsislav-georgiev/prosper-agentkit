@@ -3,7 +3,7 @@ id          = "io.github.ventsislav-georgiev.prosper-agentkit"
 name        = "prosper-agentkit"
 title       = "Prosper Agent Kit"
 description = "Guard hooks, safe defaults and named workers for Claude Code."
-version     = "0.4.20"
+version     = "0.4.21"
 author      = "Ventsislav Georgiev"
 license     = "MIT"
 
@@ -432,6 +432,6 @@ default = ""
 
 [[contributes.kit.settings]]
 key     = "spend_small_accounts"
-title   = "spend-report.py: accounts on a smaller plan, left out of account-week totals (labels, comma-separated)"
+title   = "spend-report.py: accounts on a smaller plan, comma-separated: label=weight counts its fraction of a full-size week (e.g. *Team=0.154), a bare label is left out of account-week totals"
 kind    = "string"
 default = ""

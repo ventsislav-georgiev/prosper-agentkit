@@ -5,7 +5,7 @@ import sys
 from collections import defaultdict
 from report import price
 from fit import lstsq
-from ccdata import usage_rows, small_accounts
+from ccdata import usage_rows, seat_weights
 
 acc = defaultdict(lambda: {"f": 0.0, "n": 0.0, "lo": {}, "hi": {}, "t0": None, "t1": None})
 for o in usage_rows():
@@ -21,9 +21,10 @@ for o in usage_rows():
         continue
     a["lo"][reset], a["hi"][reset] = min(a["lo"].get(reset, 9), util), max(a["hi"].get(reset, 0), util)
     a["t0"], a["t1"] = a["t0"] or o["t"], o["t"]
-SMALL = small_accounts()   # a smaller plan: left out of the fit (kit setting spend_small_accounts)
-rows = [(k, a["n"], a["f"], sum(a["hi"][r] - a["lo"][r] for r in a["hi"]) * 100) for k, a in acc.items()]
-fitr = [r for r in rows if r[0] not in SMALL and r[3] >= 15]
+SEAT = seat_weights()   # a smaller plan: its points count as that fraction of a full-size week; 0 leaves it out of the fit
+raw = {k: sum(a["hi"][r] - a["lo"][r] for r in a["hi"]) * 100 for k, a in acc.items()}
+rows = [(k, a["n"], a["f"], raw[k] * SEAT.get(k, 1)) for k, a in acc.items()]   # points in full-size account-week points
+fitr = [r for r in rows if SEAT.get(r[0], 1) > 0 and raw[r[0]] >= 15]   # 15 raw points: enough steps to measure
 if len(fitr) < 2:
     sys.exit(f"spend-report accounts: need at least 2 accounts with 15+ points (have {len(fitr)})")
 h = (max(a["t1"] for a in acc.values() if a["t1"]) - min(a["t0"] for a in acc.values() if a["t0"])) / 3600

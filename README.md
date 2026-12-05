@@ -251,7 +251,7 @@ Everything reads only.
   - break the window down: `expiry`, `tokens`, `ctxsize`, `byproject`, `revive`;
   - size the account pool: `points`, `accounts`, `fit`;
   - take one transcript apart: `compact`, `supervisor`, `floor`.
-- **Smaller plans:** list those accounts in the `spend_small_accounts` setting so the account-week totals leave them out.
+- **Smaller plans:** list those accounts in the `spend_small_accounts` setting: `label=weight` counts each at its fraction of a full-size week (e.g. `*Team=0.154`), a bare label leaves it out of the account-week totals.
 - **Daily review:** `rules/daily-review-prompt.md` in the kit folder is a prompt for a spend session to run once a day
   from a session cron. It runs the report for the last 24 hours, compares it with the day before and your baseline, and
   names at most one recommendation.

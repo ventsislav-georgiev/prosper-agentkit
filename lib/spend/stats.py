@@ -3,7 +3,9 @@
 A session is every main transcript of that name (custom title, else agent name, else file id) and its workers
 (entries.py ties them to entries and tiers). Points: each account's measured weekly-utilization rise (points.py) is
 split over the usage rows since its reading last rose, weighted by list-price dollars; a row belongs to the session
-whose transcript id is its `sess`, else to "unattributed". Accounts show by label only. Groups come from the caller.
+whose transcript id is its `sess`, else to "unattributed". An account on a smaller plan (ccdata.seat_weights, weight
+in (0, 1]) counts its points times that weight, so every point is a hundredth of a full-size account-week; a left-out
+one (weight 0) counts its points as they are. Accounts show by label only. Groups come from the caller.
 
 Per group, next to `totals` (over the chosen window): `week_points` (the group's points inside each account's CURRENT
 reset week only, so its share of the week never passes 100% on a long window); `qa_spend` (dollars, main + workers, of
@@ -43,7 +45,7 @@ import argparse, json, math, os, re, sqlite3, sys, time
 from collections import defaultdict
 from datetime import datetime, timezone
 
-from ccdata import labels, small_accounts, usage_rows
+from ccdata import labels, seat_weights, usage_rows
 from entries import collect, iso, tier_of, when, write
 from points import readings, rises
 from report import cost, ledger_uri
@@ -67,12 +69,14 @@ def weight(o):
                 u.get("cache_read_input_tokens") or 0, u.get("output_tokens") or 0)
 
 
-def split(obs, owner, start, end):
-    """In-window rises split over the rows since the previous rise: ({name: [(account, time, points)]}, unattributed)."""
+def split(obs, owner, start, end, seat={}):
+    """In-window rises split over the rows since the previous rise: ({name: [(account, time, points)]}, unattributed);
+    points in full-size account-week points (seat: ccdata.seat_weights; a left-out account keeps its own points)."""
     got, un = defaultdict(list), 0.0
     for acct, rs in obs.items():
-        pend = defaultdict(float)
+        pend, k = defaultdict(float), seat.get(acct, 1) or 1
         for t, pts, o, first in rises(rs):
+            pts = pts and pts * k
             if first:   # a reset window's first reading is its baseline: rows before it are never measured
                 pend.clear()
                 continue
@@ -234,25 +238,27 @@ def waste_total(ws):
             **{k: sum((w[k] for w in ws), 0.0) for k in ("workers_over_200k_usd", "ack_messages_usd")}}
 
 
-def capacity(obs, end, lab, small):
-    """Accounts with a reading (a smaller plan's left out of account_weeks and week_points_used), their resets and the
-    linear projection of each one's current-week points to its reset (see the module docstring)."""
+def capacity(obs, end, lab, seat):
+    """Accounts with a reading, their resets and the linear projection of each one's current-week points to its reset
+    (see the module docstring). account_weeks and week_points_used are in full-size account-weeks: each account counts
+    its seat weight (ccdata.seat_weights, default 1; 0 leaves it out), account_weeks rounded to an int (Prosper reads an
+    Int); capacity_points is the exact sum of the weights x 100 (additive key, schema 1). The projection stays in the account's own points."""
     weeks, used, resets, proj = 0, 0.0, [], []
     for a, rs in sorted(obs.items(), key=lambda x: lab(x[0])):
         last = next((x for x in reversed(rs) if x[1] is not None and x[0] < end), None)
         if not last:
             continue
         r = last[2] if isinstance(last[2], (int, float)) else None
-        if lab(a) not in small:
-            weeks += 1
-            used += last[1] * 100 if r is None or r > end else 0   # a passed reset leaves nothing used this week
+        k = seat.get(lab(a), 1)
+        weeks += k
+        used += last[1] * 100 * k if r is None or r > end else 0   # a passed reset leaves nothing used this week
         resets.append({"label": lab(a), "at": iso(r) if r else None})
         # linear: the points at the last reading over the time since the week began, carried on to the reset
         ws, pts = (r - 7 * 86400, last[1] * 100) if r and r > end else (None, None)
         rate = pts / (last[0] - ws) if ws is not None and last[0] > ws else None
         proj.append({"label": lab(a), "projected_points_at_reset": rate * (r - ws) if rate is not None else None,
                      "exhausts_at": iso(ws + 100 / rate) if rate and rate * (r - ws) >= 100 else None})
-    return {"account_weeks": weeks, "week_points_used": used, "resets": resets, "projection": proj}
+    return {"account_weeks": round(weeks), "capacity_points": weeks * 100, "week_points_used": used, "resets": resets, "projection": proj}
 
 
 def week_starts(obs, end):
@@ -288,7 +294,7 @@ def qa_return(ms, r, week, defects):
             "defects_per_100_usd_qa": d["count"] * 100 / qa_usd if qa_usd else None}
 
 
-def stats(groups, start, end, mains, workers, rows, led, known, small, defects=()):
+def stats(groups, start, end, mains, workers, rows, led, known, seat, defects=()):
     """The document from entries.collect's transcripts, converted usage rows, ledger() and the known account labels;
     groups = [(name, [member names])]."""
     obs = readings(rows)
@@ -296,9 +302,9 @@ def stats(groups, start, end, mains, workers, rows, led, known, small, defects=(
     hidden = defaultdict(lambda: f"unlabeled-{next(n)}")   # an account without a label never shows its id
     lab = lambda a: a if a in known else hidden[a]
     owner = {os.path.basename(p)[:-6]: m[0] for p, m in mains.items()}
-    got, un = split(obs, owner, start, end)
+    got, un = split(obs, owner, start, end, seat)
     ws = week_starts(obs, end)
-    week = {x: [(a, t, p) for a, t, p in v if t >= ws.get(a, 0)] for x, v in split(obs, owner, min([start, *ws.values()]), end)[0].items()}
+    week = {x: [(a, t, p) for a, t, p in v if t >= ws.get(a, 0)] for x, v in split(obs, owner, min([start, *ws.values()]), end, seat)[0].items()}
     paths = defaultdict(list)
     for p, m in sorted(mains.items()):
         paths[m[0]].append(p)
@@ -319,7 +325,7 @@ def stats(groups, start, end, mains, workers, rows, led, known, small, defects=(
                     "sessions": {x: {**{k: r[x][k] for k in ("name", "found", "ledger_project")}, **total([r[x]])} for x in r},
                     "ungrouped": sorted(active - grouped), "ungrouped_totals": total([r[x] for x in sorted(active - grouped)]),
                     "unattributed": {"points": un, "waste": waste_total([lost])},
-                    "capacity": capacity(obs, end, lab, small)})
+                    "capacity": capacity(obs, end, lab, seat)})
 
 
 def rounded(x):
@@ -338,12 +344,17 @@ def selftest():
             row(4, "key-9", "sd", .5), row(5, "key-9", "sd", .51)]   # 2 points over sa, sb; 1 unowned; 1 to d
     x = {"cwd": None, "compactions": [], "expiry_usd": 0.0, "peak": 0, "acks": 0, "compaction_usd": 0.0, "over_200k_usd": 0.0, "ack_usd": 0.0}
     mains = {f"/p/s{n}.jsonl": (n, 1.0, set(), x) for n in "abcd"}
-    d = stats([("g1", ["a", "b"]), ("g2", ["b", "c", "nobody"])], T, T + 9, mains, [], rows, {}, {"acct-a"}, set())
+    d = stats([("g1", ["a", "b"]), ("g2", ["b", "c", "nobody"])], T, T + 9, mains, [], rows, {}, {"acct-a"}, {})
     s, g, pt = d["sessions"], d["groups"], lambda n: s[n]["points"]["total"]
     assert (pt("a"), pt("b"), pt("d"), d["unattributed"]["points"], d["totals"]["points"]["total"]) == (1, 1, 1, 1, 3), d
     assert [x["totals"]["points"]["total"] for x in g] == [2, 1] and d["totals"]["spend_usd"]["main"] == 4   # b once
     assert d["ungrouped"] == ["d"] and not s["nobody"]["found"] and s["nobody"]["output"]["entries_closed"] is None
     assert not re.search(r"@|key-9", json.dumps(d)) and "unlabeled-1" in s["d"]["points"]["by_account"], "labels only"
+    # seat weights: acct-a at 0.25 scales its points to full-size points; a left-out account (0) keeps its own
+    sw = lambda seat: stats([], T, T + 9, mains, [], rows, {}, {"acct-a"}, seat)
+    w4, w0 = sw({"acct-a": 0.25}), sw({"acct-a": 0})
+    assert (w4["sessions"]["a"]["points"]["total"], w4["unattributed"]["points"], w4["sessions"]["d"]["points"]["total"]) == (0.25, 0.25, 1), w4
+    assert w0["sessions"]["a"]["points"]["total"] == 1, w0
     o = lambda *ids: {"name": "", "points": [], "spend_usd": {"main": 0, "workers": 0}, "workers": [], "reviews": set(),
                       "waste": {"compactions": [], "cache_expiry_rewrites_usd": 0, "workers_over_200k": 0, "ack_messages": 0,
                                 "compactions_usd": 0, "workers_over_200k_usd": 0, "ack_messages_usd": 0},
@@ -365,9 +376,9 @@ def selftest():
           (4, "ot", "fail_review", 1, False), (5, "far", "fail_review", 1, False), (6, "ot", "qa_finding", 2, True),
           (6, "ot", "qa_finding", 2, True), (7, "ot", "qa_finding", 1, False), (8, "far", "qa_finding", 1, True)]
     gs = [("g", ["a", "a-qa"]), ("h", ["b"]), ("nobody", ["zz"]), ("both", ["a", "b"])]
-    doc = stats(gs, E - 30 * D, E, mains, [], rows, led, {"acct-a"}, set(), ev)
+    doc = stats(gs, E - 30 * D, E, mains, [], rows, led, {"acct-a"}, {}, ev)
     wide = doc["groups"]
-    narrow = stats(gs, E - 7 * D, E, mains, [], rows, led, {"acct-a"}, set(), ev)["groups"]
+    narrow = stats(gs, E - 7 * D, E, mains, [], rows, led, {"acct-a"}, {}, ev)["groups"]
     assert [(x["totals"]["points"]["total"], x["week_points"]) for x in wide] == [(5, 2), (1, 1), (0, 0), (4, 1)], wide
     assert [(x["totals"]["points"]["total"], x["week_points"]) for x in narrow] == [(2, 2), (1, 1), (0, 0), (1, 1)], narrow
     g, h, z, both = wide
@@ -388,7 +399,7 @@ def selftest():
            ("/p/sb/subagents/w.jsonl", "/p/sb.jsonl", {}, None, [], 1.0, wx(9000, 0.0))]
     mains = {"/p/sa.jsonl": ("a", 1.0, set(), {**x, "compactions": [40.0], "compaction_usd": 1.5, "acks": 2, "ack_usd": .25}),
              "/p/sb.jsonl": ("b", 1.0, set(), x)}
-    w = stats([("g", ["a"])], T, T + 9, mains, ws_, [], {}, set(), set())
+    w = stats([("g", ["a"])], T, T + 9, mains, ws_, [], {}, set(), {})
     a, b = w["sessions"]["a"]["waste"], w["sessions"]["b"]["waste"]
     assert (a["compactions"]["usd"], a["workers_over_200k"], a["workers_over_200k_usd"], a["ack_messages"], a["ack_messages_usd"]) == (
         1.5, 1, 2.0, 2, .25), a
@@ -403,11 +414,17 @@ def selftest():
     R, D = T + 5 * 86400, 86400
     lim = lambda acct, t, u, reset: {"t": t, "acct": acct, "conv": "s/", "usage": {}, "limits": {"seven_day": {"utilization": u, "reset": reset}}}
     c = capacity(readings([lim("acct-a", R - 5 * D, .4, R), lim("acct-b", R - 5 * D, .1, R + D), lim("acct-c", T - D, .3, T - 1)]),
-                 R - 4 * D, lambda a: a, set())
+                 R - 4 * D, lambda a: a, {})
     pr = {p["label"]: p for p in c["projection"]}
     assert abs(pr["acct-a"]["projected_points_at_reset"] - 140) < 1e-6 and pr["acct-a"]["exhausts_at"] == iso(R - 2 * D), pr
     assert abs(pr["acct-b"]["projected_points_at_reset"] - 70) < 1e-6 and pr["acct-b"]["exhausts_at"] is None, pr
     assert pr["acct-c"] == {"label": "acct-c", "projected_points_at_reset": None, "exhausts_at": None}, "reset passed: no week"
+    assert (c["account_weeks"], c["week_points_used"]) == (3, 50), c
+    # seat weights: b at 0.154 counts 0.154 of a week and 0.154 x its 10 points; c left out (0); projections stay raw
+    c = capacity(readings([lim("acct-a", R - 5 * D, .4, R), lim("acct-b", R - 5 * D, .1, R + D), lim("acct-c", T - D, .3, T - 1),
+                           lim("acct-d", R - 5 * D, .2, R)]), R - 4 * D, lambda a: a, {"acct-b": 0.154, "acct-c": 0, "acct-d": 0.5})
+    assert c["account_weeks"] == 2 and type(c["account_weeks"]) is int and abs(c["capacity_points"] - 165.4) < 1e-6 and abs(c["week_points_used"] - 51.54) < 1e-6, c
+    assert abs({p["label"]: p for p in c["projection"]}["acct-b"]["projected_points_at_reset"] - 70) < 1e-6, c
     print("stats: checks passed")
 
 
@@ -435,7 +452,7 @@ def main():
     mains, workers = collect(start, end, os.path.join(state, "spend", "scan-cache") if state else None)
     # a reset window holding the start opened at most a week before it; a day of slack for the file date's zone
     rows = list(usage_rows(datetime.fromtimestamp(start - 8 * 86400).strftime("%Y-%m-%d")))
-    doc = stats(groups, start, end, mains, workers, rows, ledger(start, end), set(labels().values()), small_accounts(),
+    doc = stats(groups, start, end, mains, workers, rows, ledger(start, end), set(labels().values()), seat_weights(),
                 defect_events(start, end))
     write(json.dumps(doc, indent=1) + "\n", a.out, ".stats-")
 

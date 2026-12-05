@@ -26,8 +26,10 @@ __doc__ = """Spend review from Claude Code transcripts, Prosper's ccpool files a
 
 Times are local, 'YYYY-MM-DD HH:MM'. Dollars are API list prices, used only as weights.
 Transcripts: $CLAUDE_CONFIG_DIR/projects, else ~/.claude/projects. ccpool: $PROSPER_CCPOOL_DIR, else
-~/Library/Application Support/Prosper/agentpool (ccpool before Prosper's rename). Ledger: $LEDGER_DB as todo.py finds it. Accounts on a smaller plan
-(left out of the account-week totals): the kit setting spend_small_accounts (KIT_SPEND_SMALL_ACCOUNTS)."""
+~/Library/Application Support/Prosper/agentpool (ccpool before Prosper's rename). Ledger: $LEDGER_DB as todo.py finds it. Accounts on a smaller plan:
+the kit setting spend_small_accounts (KIT_SPEND_SMALL_ACCOUNTS), comma-separated; label=weight counts that account's
+points as weight x a full-size week in the totals, the accounts fit and stats (e.g. *Team=0.154 for a seat holding
+1/6.5 of a premium week), a bare label (or =0) leaves it out of the account-week totals and fit."""
 import os, runpy, sys
 
 CMDS = {"report", "expiry", "byproject", "tokens", "ctxsize", "revive", "points", "accounts", "fit", "compact",

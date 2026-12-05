@@ -1,9 +1,10 @@
 """Weekly-limit points used per account per local day (--hourly: per hour), measured from the ccpool usage rows (ccdata.py).
-Running max of seven_day utilization per reset window; 100 points = one full-size account-week."""
+Running max of seven_day utilization per reset window; 100 points = one account-week of that account. The full-size
+total weighs each account by its seat size (ccdata.seat_weights: 100 weighted points = one full-size account-week)."""
 import sys
 from collections import defaultdict
 from datetime import datetime
-from ccdata import NEW, usage_rows, small_accounts
+from ccdata import NEW, usage_rows, seat_weights
 
 
 def readings(rows=None):
@@ -40,7 +41,7 @@ def rises(rs):
 
 def main():
     fmt = "%m-%d %a %H" if sys.argv[1:] == ["--hourly"] else "%Y-%m-%d %a"
-    small = small_accounts()   # smaller plans: left out of the full-size total
+    seat = seat_weights()   # a smaller plan counts its fraction of a full-size week; 0 leaves it out
     obs = {a: [x for x in rs if x[1] is not None] for a, rs in readings().items()}
     obs = {a: rs for a, rs in obs.items() if rs}
     if not obs:
@@ -55,7 +56,7 @@ def main():
     accts = sorted(obs)
     print("day            " + " ".join(f"{a[:10]:>10s}" for a in accts) + "  full-size total")
     for d in sorted(day):
-        tot = sum(v for a, v in day[d].items() if a not in small)
+        tot = sum(v * seat.get(a, 1) for a, v in day[d].items())
         print(f"{d}  " + " ".join(f"{day[d].get(a,0):10.0f}" for a in accts) + f"  {tot:6.0f}")
 
 
