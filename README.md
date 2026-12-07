@@ -121,7 +121,8 @@ checks the supervisor's work before it ships.
 
 The kit says what a heartbeat does, not how often:
 
-- run `todo.py plan` and act on what it flags;
+- run `todo.py plan` and act on what it flags (it also stamps the heartbeat: the status line shows a red
+  `heartbeat <age>` when the stamp goes stale in business hours, the sign that the cron was dropped);
 - run `ListAgents` and `git worktree list`, then stop finished workers and remove leftover worktrees.
 
 - **When:** in Claude Code's self-paced `/loop`, each tick schedules the next; every 20 to 30 minutes works well.

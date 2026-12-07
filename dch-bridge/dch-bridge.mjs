@@ -11,6 +11,7 @@ import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSyn
 import { dirname, join } from 'node:path';
 import { isatty } from 'node:tty';
 import { kitStateDir } from './lib/config-dir.mjs';
+import { heartbeatAge } from './lib/heartbeat.mjs';
 import { load, prMeta, refreshIfStale } from './prs.mjs';
 import { xrayCounts } from './xray.mjs';
 
@@ -69,7 +70,9 @@ function pushMeta(sid, state, dch = process.env.DCH_SESSION, force = false) {
  * "<model> <effort>" as dim text, then for open PRs, open questions and schedules a coloured Nerd Font glyph and the
  * number, in that order, no labels; a count of 0 or unknown is left out. The glyphs stand in for Prosper's SF Symbols
  * (arrow.triangle.pull, questionmark.bubble, clock.arrow.circlepath) and the colours are Prosper's default theme blue
- * (#21CCFF), the questions orange (#FF9433) and indigo (#5D81FF). Every part ends with an SGR reset.
+ * (#21CCFF), the questions orange (#FF9433) and indigo (#5D81FF). Last, only when the session's heartbeat stamp is
+ * stale (lib/heartbeat.mjs), "heartbeat <age>" in red (#FF453A): hours, or days from 48 h. Every part ends with an SGR
+ * reset.
  */
 const DIM = '\x1b[2m', RESET = '\x1b[0m';
 const fg = (r, g, b) => `\x1b[38;2;${r};${g};${b}m`;
@@ -79,12 +82,14 @@ const COUNTS = [
   ['schedules', '\u{f1da}', fg(93, 129, 255)], // nf-fa-history (clock with a circling arrow)
 ];
 const text = (v) => (typeof v === 'string' ? v.replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim().slice(0, 60) : '');
-function statusLine(input, counts) {
+const ago = (ms) => (ms < 48 * 3600_000 ? `${Math.floor(ms / 3600_000)}h` : `${Math.floor(ms / 86_400_000)}d`);
+function statusLine(input, counts, staleMs = null) {
   const words = [text(input?.model?.display_name), text(input?.effort?.level)].filter(Boolean).join(' ');
   const parts = words ? [`${DIM}${words}${RESET}`] : [];
   for (const [k, glyph, colour] of COUNTS) {
     if (Number.isSafeInteger(counts[k]) && counts[k] > 0) parts.push(`${colour}${glyph} ${counts[k]}${RESET}`);
   }
+  if (Number.isFinite(staleMs) && staleMs > 0) parts.push(`${fg(255, 69, 58)}heartbeat ${ago(staleMs)}${RESET}`);
   return parts.join(' ');
 }
 
@@ -102,7 +107,8 @@ if (process.argv[2] === '--refresh') {
   pushMeta(sid, state);
   refreshIfStale(sid, state);
   try {
-    const line = statusLine(input, { prs: prMeta(state).open_total, ...xrayCounts(sid, process.env.DCH_SESSION) });
+    const counts = { prs: prMeta(state).open_total, ...xrayCounts(sid, process.env.DCH_SESSION) };
+    const line = statusLine(input, counts, heartbeatAge(process.env.DCH_SESSION));
     if (line) process.stdout.write(`${line}\n`);
   } catch { /* never an error on the status line */ }
 }

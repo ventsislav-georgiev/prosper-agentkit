@@ -60,6 +60,9 @@ piece: you can switch any piece off on the install sheet and keep the rest.
 - `ledger-tools`: the `todo.py` and `memory.py` commands in the kit's bin folder. `todo.py` keeps per-project work
   ledgers (entries, status lines, rounds, operator questions) in one SQLite database; every write takes
   `--expect-version` and refuses a stale one with exit 3, and needs a writer name (`--actor` or `LEDGER_ACTOR`).
+  `todo.py plan <project>` also writes the heartbeat stamp `heartbeat/<DCH_SESSION>.stamp` in the kit's state folder
+  (the time, mtime = last plan; nothing without `DCH_SESSION`, for a name outside `[0-9A-Za-z._-]{1,64}`, or when the
+  write fails), which `dch-bridge` reads.
   `memory.py` keeps Claude Code memory notes in the same database and rewrites the matching file under
   `~/.claude/projects/<project>/memory/` on every write. The database is `ledger.sqlite3` in the kit's state folder;
   set `LEDGER_DB` (or `KIT_LEDGER_DB`; `LEDGER_DB` wins) to a file path to use another one. Run either with `--help` for the commands.
@@ -185,7 +188,10 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   because that is the hook Claude Code calls on every update with the live session. It prints one line: the model's
   display name and effort level (`model.display_name`, `effort.level` from the stdin payload) as dim text, then a coloured
   Nerd Font glyph and a number, no labels, for the open pull requests (U+F407, blue), the open questions (U+F0186, orange)
-  and the pending schedules (U+F1DA, indigo); a count of 0 or unknown is left out. The pull request count is the bridge's
+  and the pending schedules (U+F1DA, indigo); a count of 0 or unknown is left out. Last comes `heartbeat <age>` in red
+  (hours, days from 48 h) when the session's heartbeat stamp (`heartbeat/<DCH_SESSION>.stamp`, written by
+  `todo.py plan`) is stale: Monday to Friday 08:00-19:00 local only, and 2 h or more since the later of the stamp and
+  today's 08:00. No stamp (a session that never ran `plan`) or no `DCH_SESSION` shows nothing. The pull request count is the bridge's
   own `open_total`; the other two come from `dch --xray <DCH_SESSION> --questions --json` and `--schedules --json`,
   counted as Prosper's Questions (open: not done or dropped) and Schedules (pending as drawn) tabs, read by a detached
   refresher into `hud/xray-<session>.json` when that is older than 30 s, so the line never waits on dch. Without

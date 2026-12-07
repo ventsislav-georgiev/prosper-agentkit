@@ -129,6 +129,10 @@ reprioritised, and every one stays planned and pending until it is done.
   (`[IDLE]`, `[UNBLOCKED]`, parked entries with their condition, recent drops) and ends with what to
   do about each flag. Act on the flags in that tick. A status answer is built from its lines, one
   entry per line, never from memory of the session.
+- Each `plan` also stamps the session's heartbeat. A red `heartbeat <age>` on the status line means the
+  heartbeat cron was dropped (session-only cron jobs can vanish inside a running session): re-arm it
+  with `CronCreate` at once. A session that keeps no heartbeat deletes its stamp file instead
+  (`<kit state>/heartbeat/<DCH_SESSION>.stamp`).
 - `DROPPED` needs the operator's own words: `set-status --status DROPPED --operator '<quote>'`; the
   tool refuses without them, and folding an entry into another is a drop of the first. Parking is
   the agent's call, with the un-park condition in the note; the sweep reopens it when that passes.

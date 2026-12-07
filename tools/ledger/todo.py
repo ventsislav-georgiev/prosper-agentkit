@@ -340,10 +340,34 @@ def cmd_list(args):
     emit([row_out(r) for r in db.execute(sql + " ORDER BY ord", params)])
 
 
+def stamp_heartbeat(env=os.environ):
+    """#2445: <kit state>/heartbeat/<DCH_SESSION>.stamp, touched by every `plan` (each heartbeat tick runs one).
+    The dch-bridge status line shows "heartbeat <age>" when it goes stale in business hours: a session-only cron
+    can be dropped inside a running session. Never fails the plan: no session, an odd name or a write error skip it."""
+    session = env.get("DCH_SESSION") or ""
+    if not re.fullmatch(r"[0-9A-Za-z._-]{1,64}", session):
+        return
+    if env.get("KIT_STATE_DIR"):
+        state = Path(env["KIT_STATE_DIR"])
+    else:
+        state = Path(env.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")) / "prosper-agentkit"
+    tmp = state / "heartbeat" / f".{session}.{os.getpid()}.tmp"
+    try:
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(datetime.now(timezone.utc).isoformat(timespec="seconds") + "\n")
+        os.replace(tmp, tmp.parent / f"{session}.stamp")
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def cmd_plan(args):
     """Everything not closed, one line each, in work order: what a status answer is built from.
     Flags: IDLE (IN PROGRESS, no write for --idle-days), UNBLOCKED (every blocker is closed),
     and each PARKED entry carries its park line, so a condition that has passed is readable."""
+    stamp_heartbeat()
     db = connect()
     name = resolve(db, args.project)
     closed = {r["entry_id"] for r in db.execute(
