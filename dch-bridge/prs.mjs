@@ -12,6 +12,7 @@
 // construction — no shared-file race like the OMC stdin cache has.
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getClaudeConfigDir, kitStateDir } from './lib/config-dir.mjs';
@@ -168,16 +169,34 @@ export function parseUrl(url) {
   return m ? { host: m[1], repo: `${m[2]}/${m[3]}`, num: Number(m[4]) } : null;
 }
 
+// #2454: the hosts gh has a login for, the top-level keys of its hosts.yml (gh's own lookup: GH_CONFIG_DIR, else
+// $XDG_CONFIG_HOME/gh, else ~/.config/gh). null when the file is unreadable or names no host: then nothing is known and
+// every host passes, as before (gh may run on GH_TOKEN alone, or hosts.yml may be mid-write). Only the keys are read.
+function ghHosts() {
+  const dir = process.env.GH_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'gh');
+  try {
+    const hosts = new Set([...readFileSync(join(dir, 'hosts.yml'), 'utf8').matchAll(/^([A-Za-z0-9][A-Za-z0-9.-]*):[ \t]*$/gm)]
+      .map((m) => m[1].toLowerCase()));
+    return hosts.size ? hosts : null;
+  } catch { return null; }
+}
+// gh can read a PR on this host: github.com, GH_HOST, or a host in hosts.yml (any host when hosts.yml is unknown). A
+// fixture URL like https://example.com/o/r/pull/12 is not: gh would fail on it every pass and the PR would stay listed.
+const ghCan = (host, hosts) => hosts === null || hosts.has(host.toLowerCase()) || host.toLowerCase() === 'github.com'
+  || host.toLowerCase() === String(process.env.GH_HOST ?? '').toLowerCase();
+
 // `found`: the URLs come from a transcript scan (refresh.mjs), not a hook that saw the PR opened just now. A found PR
 // is hidden (prMeta) until gh says it is open, and a found one that is merged or closed is never counted: it may be
 // an old PR counted before mergedUrls existed, so counting it could double the total.
 export function add(sid, urls, found = false) {
   const state = load(sid);
   state.open ??= {};
+  const hosts = ghHosts();
   for (const url of urls) {
     const pr = parseUrl(url); // anything but a PR URL is refused: no flag, no escape reaches gh or the state
     // Already tracked, or already counted as merged (or a found one already seen closed) — re-adding would double it.
-    if (pr && !state.open[url] && !(state.mergedUrls ?? []).includes(url)) {
+    // A host gh has no login for is refused (#2454).
+    if (pr && ghCan(pr.host, hosts) && !state.open[url] && !(state.mergedUrls ?? []).includes(url)) {
       state.open[url] = found ? { repo: pr.repo, num: pr.num, found: true } : { repo: pr.repo, num: pr.num };
     }
   }
@@ -193,9 +212,12 @@ export function refresh(sid, { deadline = Infinity, force = false } = {}) {
   state.open ??= {};
   state.mergedUrls ??= [];
   let reads = 0, failed = false;
+  const hosts = ghHosts();
   for (const [url, pr] of Object.entries(state.open)) {
     const ref = parseUrl(url);
     if (!ref) { delete state.open[url]; continue; } // a state file edited by hand: never handed to gh
+    // #2454: a host gh has no login for never answers, and its error is no GONE, so it would be retried every pass
+    if (!ghCan(ref.host, hosts)) { delete state.open[url]; continue; }
     const left = deadline - Date.now();
     if (left < 1000) { failed = true; continue; } // under a second left: no call that would be cut off
     let info;

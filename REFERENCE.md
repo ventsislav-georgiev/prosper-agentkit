@@ -202,7 +202,9 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   `hud/` in the kit's state folder. It replaces your status line while it is on; Remove puts yours back.
 - `prs-hook`: a `PostToolUse` hook for `Bash` that feeds `dch-bridge`. When a `gh pr create` command
   finishes, each pull request URL (https, any host, then owner, repo, `pull` and the number) it printed is added to the
-  session's list; anything else adds nothing. It never blocks and prints nothing. Needs `dch-bridge`. A session with no kit PR state takes its list once from the pre-kit HUD file (`~/.claude/hud/prs-<session>.json`) and never changes that file.
+  session's list; anything else adds nothing. Only a call that runs `gh pr create` as a command counts: output printed by
+  a script, heredoc or `rg` that merely mentions it adds nothing. A host missing from gh's `hosts.yml` (when it lists
+  any) is refused, and the background check drops one already listed, since gh can never read it. It never blocks and prints nothing. Needs `dch-bridge`. A session with no kit PR state takes its list once from the pre-kit HUD file (`~/.claude/hud/prs-<session>.json`) and never changes that file.
   It also fires for the calls a subagent makes, under the main session's id, so a PR a worker opens is caught too.
   When a `gh pr create` call shows no pull request URL (`| tail -2` cut it off, or it went to a file), the hook asks
   `gh pr view` in the background for the open pull request of its head branch (`--head`/`-H`, glued `-HX` included,

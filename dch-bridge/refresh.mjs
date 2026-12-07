@@ -41,6 +41,7 @@ const CD_END = /^(?:(?:&&|;)\(*$|\))/; // what may follow `cd <dir>`: && or ; (a
 const BOOL_LETTERS = 'dfwe', VALUE_LETTERS = 'HRBtbalmprFT'; // gh pr create's one-letter flags
 const SEP = /^[();&|]+$/; // a run of only these ends a command (and gh's flags); a redirect (> <) does neither
 const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const RESERVED = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', '{', 'time']); // shell words before a command word
 const VALUE_FLAGS = new Set(['--title', '-t', '--body', '-b', '--base', '-B', '--label', '-l', '--assignee', '-a', '--reviewer',
   '-r', '--milestone', '-m', '--project', '-p', '--body-file', '-F', '--template', '-T', '--recover']);
 const MAX_MISSES = 5;
@@ -99,6 +100,23 @@ export function words(cmd) {
   return out;
 }
 
+// True when `gh pr create` (gh by any path) is the first word of a command, after any VAR=value words, outside heredoc
+// bodies, quotes and comments: target()'s rule for finding it (prs-add.py runs_create). #2454: a call that only mentions
+// it (a heredoc body, `echo 'gh pr create'`, `rg 'gh pr create' f`) is no create, whatever its output prints.
+export function runsCreate(command) {
+  const t = words(command);
+  if (!t) return false;
+  let start = true;
+  for (let i = 0; i < t.length; i++) {
+    const x = t[i];
+    if (OPS.test(x)) start = SEP.test(x);
+    else if (start && (ASSIGN.test(x) || RESERVED.has(x))) { /* VAR=value or a reserved word (if, do, !): the command word follows */ }
+    else if (start && basename(x) === 'gh' && t[i + 1] === 'pr' && t[i + 2] === 'create') return true;
+    else start = false;
+  }
+  return false;
+}
+
 // {head, repo, dir} for the first `gh pr create` in a command (head '' = dir's branch), or null when it cannot be
 // resolved safely: the prs-hook's target(), same rules (its docstring; rows in tests/prs-hook.test.sh and
 // tests/dch-bridge/refresh.test.mjs). What is understood, and nothing more:
@@ -135,7 +153,7 @@ export function target(command, cwd) {
       }
       start = SEP.test(x);
     }
-    else if (start && ASSIGN.test(x)) { /* VAR=value before the command word */ }
+    else if (start && (ASSIGN.test(x) || RESERVED.has(x))) { /* VAR=value or a reserved word (if, do, !): the command word follows */ }
     else if (start && basename(x) === 'gh' && t[i + 1] === 'pr' && t[i + 2] === 'create') at = i;
     else if (start && x === 'cd') {
       let j = i + 1;
@@ -236,7 +254,7 @@ export function tail(path, max = TAIL_BYTES) {
   } finally { closeSync(fd); }
 }
 
-// The PR URLs a transcript's `gh pr create` Bash calls printed, in order, each once. A result whose call fell before
+// The PR URLs a transcript's `gh pr create` Bash calls (runsCreate) printed, in order, each once. A result whose call fell before
 // the tail is skipped. `misses` (optional) gets the target() of each create whose result printed no pull URL.
 export function prUrls(text, misses) {
   const creates = new Map(), found = [];
@@ -247,7 +265,7 @@ export function prUrls(text, misses) {
     const content = o?.message?.content;
     if (!Array.isArray(content)) continue;
     for (const b of content) {
-      if (b?.type === 'tool_use' && b.name === 'Bash' && String(b.input?.command ?? '').includes('gh pr create')) {
+      if (b?.type === 'tool_use' && b.name === 'Bash' && runsCreate(String(b.input?.command ?? ''))) {
         creates.set(b.id, [String(b.input.command), o.cwd]);
       } else if (b?.type === 'tool_result' && creates.has(b.tool_use_id)) {
         const parts = typeof b.content === 'string' ? [b.content]
@@ -255,8 +273,7 @@ export function prUrls(text, misses) {
         if (typeof o.toolUseResult?.stdout === 'string') parts.push(o.toolUseResult.stdout);
         const urls = parts.join('\n').split(/\s+/).filter((tok) => parseUrl(tok));
         for (const tok of urls) if (!found.includes(tok)) found.push(tok);
-        const t = !urls.length && misses && /(^|[\s;&|(/])gh\s+pr\s+create\b/.test(creates.get(b.tool_use_id)[0])
-          ? target(...creates.get(b.tool_use_id)) : null;
+        const t = !urls.length && misses ? target(...creates.get(b.tool_use_id)) : null;
         if (t && !misses.some((m) => m.head === t.head && m.repo === t.repo && m.dir === t.dir)) misses.push(t);
       }
     }

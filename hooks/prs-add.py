@@ -4,7 +4,9 @@
 
 When a `gh pr create` command finishes, each pull request URL it printed (https, a host with no user or port, then
 owner, repo, `pull` and a number as the path, no query or fragment) is handed to `dch-bridge/prs.mjs add <session id>`
-on stdin. Any host passes, so GitHub Enterprise works. Anything else adds nothing. Always exits 0 and prints nothing.
+on stdin. Any host passes here, so GitHub Enterprise works (prs.mjs add refuses a host gh has no login for). Anything else adds
+nothing. #2454: only a call that runs gh pr create as a command (runs_create, the rule below) counts: a heredoc body,
+a quoted string or `rg 'gh pr create'` that prints a pull URL adds nothing. Always exits 0 and prints nothing.
 #2398: a `gh pr create` whose result shows no PR URL (`| tail -2` kept a notice gh prints after it, `> file`, a wrapper
 script) is resolved by its head branch instead. What is understood, and nothing more:
 - the command: `gh pr create` (gh by any path) as the first word of a command, that is at the start of the text or
@@ -40,7 +42,6 @@ PATH = re.compile(r"/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+")
 SID = re.compile(r"[A-Za-z0-9-]+")
 HEAD = re.compile(r"(?!-)[A-Za-z0-9._/-]{1,200}")
 REPO = re.compile(r"(?!-)([A-Za-z0-9.-]+/)?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")  # [HOST/]OWNER/REPO
-CREATE = re.compile(r"(^|[\s;&|(/])gh\s+pr\s+create\b")  # gh run as a command, not `rg 'gh pr create'`
 OPS = set("();<>|&")
 QUOTED = {c: chr(0xE000 + n) for n, c in enumerate("();<>|&")}  # a quoted or escaped operator character, in a word
 UNQUOTE = str.maketrans({v: k for k, v in QUOTED.items()})
@@ -73,7 +74,7 @@ def pr_url(tok):
 def urls(event):
     if not isinstance(event, dict) or not isinstance(event.get("tool_input"), dict):
         return []
-    if "gh pr create" not in str(event["tool_input"].get("command", "")):
+    if not runs_create(str(event["tool_input"].get("command", ""))):
         return []
     r = event.get("tool_response")
     out = r.get("stdout") if isinstance(r, dict) else r
@@ -151,6 +152,28 @@ def words(command):
     lex.commenters = ""
     return list(lex)
 
+RESERVED = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "time"}  # shell words before a command word
+
+
+def runs_create(command):
+    """True when `gh pr create` (gh by any path) is the first word of a command, after any VAR=value words, outside
+    heredoc bodies, quotes and comments: target()'s rule for finding it. Unreadable quoting is False."""
+    try:
+        toks = words(command)
+    except ValueError:
+        return False
+    start = True
+    for i, t in enumerate(toks):
+        if op(t):
+            start = op(t, SEP)
+        elif start and (ASSIGN.match(t) or t in RESERVED):
+            pass   # VAR=value, or a reserved word (`if gh pr create`, `do gh …`, `! gh …`): the command word follows
+        elif start and os.path.basename(t) == "gh" and toks[i + 1:i + 3] == ["pr", "create"]:
+            return True
+        else:
+            start = False
+    return False
+
 
 def target(command, cwd):
     """(head or "", repo or "", dir) for the first `gh pr create` in command; None when it cannot be resolved safely.
@@ -171,8 +194,8 @@ def target(command, cwd):
                         return None
                     d = outer.pop()
             start = op(t, SEP)
-        elif start and ASSIGN.match(t):
-            pass
+        elif start and (ASSIGN.match(t) or t in RESERVED):
+            pass   # VAR=value, or a reserved word (`if gh pr create`, `do gh …`, `! gh …`): the command word follows
         elif start and os.path.basename(t) == "gh" and toks[i + 1:i + 3] == ["pr", "create"]:
             at = i
         elif start and t == "cd":
@@ -294,7 +317,7 @@ def main():
         for u in found:
             add(sid, u)
         command = str((event.get("tool_input") or {}).get("command", ""))
-        if found or not CREATE.search(command):
+        if found or not runs_create(command):
             return
         t = target(command, event.get("cwd"))
         if t is None or not find("gh"):
