@@ -41,9 +41,10 @@ live_watchers() {
 
 audit() {
   local owner="${1:-}" rows live url repo num reasons green owed=0 total=0
-  # One batched GraphQL search: every state the audit reads rides on the search nodes.
+  # One batched GraphQL search: every state the audit reads rides on the search nodes. Ten per page: with each node's
+  # reviewThreads(first:100) and check rollup, a 50-node page answers HTTP 502 for an account with ~40 open PRs.
   rows=$(gh api graphql --paginate -f q="is:pr is:open author:@me archived:false${owner:+ user:$owner}" \
-    -f query='query($q:String!,$endCursor:String){search(query:$q,type:ISSUE,first:50,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{... on PullRequest{url number isDraft mergeStateStatus reviewDecision repository{nameWithOwner} reviewThreads(first:100){nodes{isResolved}} commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}' |
+    -f query='query($q:String!,$endCursor:String){search(query:$q,type:ISSUE,first:10,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{... on PullRequest{url number isDraft mergeStateStatus reviewDecision repository{nameWithOwner} reviewThreads(first:100){nodes{isResolved}} commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}' |
     jq -r '.data.search.nodes[] | select(.url) | [.url, .repository.nameWithOwner, (.number|tostring),
       (.mergeStateStatus == "CLEAN" and (.isDraft | not) and (.commits.nodes[0].commit.statusCheckRollup.state // "") == "SUCCESS" | tostring), ([
         (if .isDraft then "draft" else empty end),
