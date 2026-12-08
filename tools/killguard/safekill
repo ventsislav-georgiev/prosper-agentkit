@@ -1,7 +1,8 @@
 #!/bin/bash
 # safekill [-n] [-s SIG] <pattern>: signal this user's processes whose full command line matches <pattern>, by pid.
-# Lists the matches first; refuses outright, killing nothing, when the pattern is short or numeric or when any match is a
-# Claude or dch session. pgrep already leaves out this script and its ancestors.
+# Lists the matches first, one line per pid; refuses outright, killing nothing, when the pattern is short or numeric or
+# when any match is a Claude or dch session or a Claude Code tool shell. pgrep already leaves out this script and its
+# ancestors.
 set -euo pipefail
 
 dry= sig=TERM
@@ -18,20 +19,30 @@ if [[ ${#pat} -lt 6 || $pat =~ ^[0-9[:space:].*-]+$ ]]; then
   exit 2
 fi
 
-PROTECT='/tmp/dch-[0-9]+/|/tmp/cc-socks/|(^|/)(claude|dch)( |$)'
+# A Claude or dch session, or a Claude Code Bash tool shell (zsh/bash -c source ~/.claude/shell-snapshots/...).
+PROTECT='/tmp/dch-[0-9]+/|/tmp/cc-socks/|(^|/)(claude|dch)( |$)|/\.claude/shell-snapshots/'
 
-list=$(/usr/bin/pgrep -U "$(/usr/bin/id -u)" -fl -- "$pat" || true)
-[[ -n $list ]] || { echo "safekill: no process matches '$pat'" >&2; exit 1; }
-echo "$list"
+# pgrep prints pids only, one per line; the command of each comes from ps by pid. A command line holding newlines (a
+# heredoc in a tool shell) must not turn into several lines: its continuation lines are argv text, never pids. ps
+# prints a newline as \012; both forms, and CR, collapse to a space, so one pid is one line and one decision.
+pids=() list='' prot=''
+for pid in $(/usr/bin/pgrep -U "$(/usr/bin/id -u)" -f -- "$pat" || true); do
+  [[ $pid =~ ^[0-9]+$ ]] || continue
+  cmd=$(/bin/ps -o command= -p "$pid" 2>/dev/null) || continue # gone since pgrep
+  cmd=${cmd//$'\n'/ } cmd=${cmd//$'\r'/ } cmd=${cmd//\\012/ } cmd=${cmd//\\015/ }
+  [[ -n $cmd ]] || continue
+  pids+=("$pid") list+="$pid $cmd"$'\n'
+  if /usr/bin/grep -Eq -- "$PROTECT" <<<"$cmd"; then prot+="$pid $cmd"$'\n'; fi
+done
+[[ ${#pids[@]} -gt 0 ]] || { echo "safekill: no process matches '$pat'" >&2; exit 1; }
+printf %s "$list"
 
-if prot=$(/usr/bin/cut -d' ' -f2- <<<"$list" | /usr/bin/grep -En "$PROTECT"); then
-  echo "safekill: refused: the pattern matches a Claude or dch session; narrow it, or kill <pid> by hand:" >&2
-  echo "$prot" >&2
+if [[ -n $prot ]]; then
+  echo "safekill: refused: the pattern matches a Claude or dch session or a Claude Code tool shell; narrow it, or kill <pid> by hand:" >&2
+  printf %s "$prot" >&2
   exit 3
 fi
 
 [[ -z $dry ]] || { echo "safekill: dry run, nothing signalled" >&2; exit 0; }
-pids=$(/usr/bin/cut -d' ' -f1 <<<"$list")
-# shellcheck disable=SC2086
-kill -s "$sig" $pids
-echo "safekill: sent SIG$sig to $(echo $pids)" >&2
+kill -s "$sig" "${pids[@]}"
+echo "safekill: sent SIG$sig to ${pids[*]}" >&2

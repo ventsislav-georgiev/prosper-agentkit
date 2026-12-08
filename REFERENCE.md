@@ -12,8 +12,9 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   worker protocol, PR links, Slack messages through `slack-say.py`), naming the kit's bin folder once as `KIT_BIN=<path>`
   and every tool as `$KIT_BIN/<tool>` after it. It ends by importing your own `local.md` from the kit's config folder. It stays on while any other instruction piece is on. It does not repeat the killguard-rules, prodguard-rules, prosper-rules or workers-rules pieces: turning one of those off drops its rules from every session.
 - `killguard-tools`: the `safekill` command in the kit's bin folder. `safekill [-n] [-s SIG] <pattern>` lists your
-  processes whose command line matches, then signals them by pid. It signals nothing when the pattern is under 6
-  characters or only digits, or when any match is a Claude Code or dch session; `-n` only lists.
+  processes whose command line matches, one line per pid, then signals them by pid. It signals nothing when the
+  pattern is under 6 characters or only digits, or when any match is a Claude Code or dch session or a Claude Code Bash
+  tool shell; `-n` only lists.
 - `killguard-hook`: a `PreToolUse` hook for `Bash` and `Monitor` that denies `pkill` and `killall` in any command
   position. Needs `killguard-tools`.
 - `killguard-rules`: instruction text: kill the pid you recorded, use `safekill` for a pattern. Needs `killguard-hook`.
