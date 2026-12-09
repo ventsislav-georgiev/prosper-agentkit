@@ -20,7 +20,7 @@ A way of working for Claude Code, installed and removed by Prosper as one kit.
 ## How it works
 
 The kit's `CLAUDE.md` holds the protocol, and seven short rule files hold the safety and tooling rules. Your own
-`local.md` is read last, so your lines win.
+`local.md` holds your lines, and where they differ from the kit's, yours win.
 
 The sections follow the work: who does it, where it is tracked, what keeps it moving, what keeps it safe, and the tools
 around it.
@@ -301,7 +301,7 @@ All in `~/.config/prosper-agentkit/`:
 
 | File | What it does |
 |---|---|
-| `local.md` | your own instructions; read last, never overwritten by the kit |
+| `local.md` | your own instructions; they win over the kit's, never overwritten by the kit |
 | `worker-rules.md` | rules every worker gets at start (`worker-rules-hook`). Without it workers get the kit's lean-code rules; your file replaces them whole, and an empty file sends nothing |
 | `prodguard.conf`, `removeguard.conf` | production targets and delete scopes; the examples are copied there for you |
 | `hooks/<name>.pre`, `hooks/<name>.post` | your own script before or after any hook or tool |

@@ -16,5 +16,5 @@ and tools pinned in its frontmatter (`worker-haiku` is read-only).
   as `KIT_BIN={{kit_bin}}`: the agent files call the kit's tools through `$KIT_BIN`.
 - When your session's memory is a composed folder (`~/.claude/memory-sessions/<name>/`), name it as
   `MEMORY_DIR=<path>`: the worker reads that index instead of the project's.
-- Its `description` leads with its tier in brackets, then the ledger project and id — `[opus/high] <project> #<id> Extract the billing module` — so the panel shows the tier and spend-report ties the worker's tokens to the entry. Ask it to claim the entry with `--fork --worker <model>/<effort>` on its first ledger write.
-- Ask it for a short report and a file with the full result, and check that file before you rely on it.
+- Its `description` leads with its tier in brackets, then the ledger project and id — `[opus/high] <project> #<id> Extract the billing module` — so the panel shows the tier and spend-report ties the worker's tokens to the entry.
+- Its agent file has it report briefly and write the full result to a file: check that file before you rely on it.

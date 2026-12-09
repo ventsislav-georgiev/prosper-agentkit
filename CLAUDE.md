@@ -1,6 +1,6 @@
 # Prosper Agent Kit
 
-Rules from the prosper-agentkit kit follow; your own lines are in local.md, read last.
+Rules from the prosper-agentkit kit follow; your own lines are in local.md, and where they differ from the kit's, yours win.
 
 The kit's bin folder is `KIT_BIN={{kit_bin}}`. Your shell does not set `KIT_BIN`: where these rules write
 `$KIT_BIN/<tool>`, run the tool by that folder's full path.
@@ -14,11 +14,11 @@ Use over POSIX equivalents (gitignore-aware, faster, better defaults). POSIX onl
 - `sd 're' 'repl' <files>` > `sed -i` — in-place by default, sane regex
 - `ast-grep` (`sg`) for structural refactors > regex: `sg -p 'console.log($A)' -r 'logger.info($A)' -l ts --update-all`
 - `jq` for JSON (`jaq` drop-in, ~2× faster, use >10 MB); `yq -p yaml -o json` for YAML/TOML/XML/CSV conversion
-- `eza` > `ls` (`-l --git`, `-T` tree); `zoxide` (`z frag`) > `cd`; `fzf` interactive filter
+- `eza` > `ls` (`-l --git`, `-T` tree)
 - `bat` for viewing only — when piping use plain read or `bat -pp`; `delta` git pager; `difft` AST-aware diffs
 - `hyperfine` for benchmarks; `gh`/`glab` for GitHub/GitLab; `gitleaks detect` before commits
 - macOS: `gsed` for GNU `sed -i` semantics
-- Extras: `tokei` LOC, `dust` du, `duf` df, `procs` ps, `gron` grep-able JSON, `mlr` CSV, `dasel` any-format query, `xh` curl, `choose` cut/awk, `htmlq` HTML extract, `glow` render MD, `ouch` archives, `zellij` tmux
+- Extras: `tokei` LOC, `dust` du, `duf` df, `procs` ps, `gron` grep-able JSON, `mlr` CSV, `dasel` any-format query, `xh` curl, `choose` cut/awk, `htmlq` HTML extract, `ouch` archives
 
 # Long-Running Monitors — Use the Kit's Monitors in `$KIT_BIN`
 

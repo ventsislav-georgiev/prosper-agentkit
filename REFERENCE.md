@@ -343,8 +343,8 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
 
 ## Customise
 
-- Put your own instructions in `local.md` in the kit's config folder (`~/.config/prosper-agentkit/local.md`). It is
-  read last and the kit never overwrites it.
+- Put your own instructions in `local.md` in the kit's config folder (`~/.config/prosper-agentkit/local.md`). Where its
+  lines differ from the kit's, they win, and the kit never overwrites it.
 - Rules every worker should get go in `worker-rules.md` in the same folder; the `worker-rules-hook` piece hands them
   to each subagent at start (workers do not read `local.md`). Without the file workers get the kit's lean-code rules;
   your file replaces them whole, and an empty file sends nothing. For main sessions, switch `lean-code-rules` off.
