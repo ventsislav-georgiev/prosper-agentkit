@@ -177,7 +177,7 @@ reprioritised, and every one stays planned and pending until it is done.
   narrowed). A medium- or high-risk PR (by its label, or a `prod-change-rules` trigger) carries
   that piece's checklist (`## Rollback`, a backup when a revert cannot undo it); missing is a fail.
   No label and no trigger is low risk and owes nothing. Judge a dead worker by its output file, not
-  its stall message. Pass → close stands;
+  its stall message. Pass → the entry stays IN PROGRESS until the merge closes it;
   record every gate verdict as `todo.py append <project> <id> '<findings>' --kind review --verdict pass|fail --expect-version <v>`:
   one review event per gate (QA or a second reviewer concurring is a round, not a second verdict);
   the tier defaults to the entry's last dispatch, give `--tier <model>/<effort>` when the review
