@@ -150,6 +150,17 @@ def connect(path=None):
     return db
 
 
+def touch_questions_stamp(db):
+    """After a committed write to `questions`: bump <db file>.questions.stamp (a watcher waits on it).
+    The ledger write already committed, so a failure here is swallowed."""
+    try:
+        f = db.execute("PRAGMA database_list").fetchone()["file"]
+        if f:
+            Path(f + ".questions.stamp").touch()
+    except (OSError, sqlite3.Error):
+        pass
+
+
 def migrate(db):
     """Add questions.session to a table made before it, once. Idempotent; safe on a live DB."""
     if "session" in {r["name"] for r in db.execute("PRAGMA table_info(questions)")}:
@@ -166,6 +177,7 @@ def migrate(db):
         if db.in_transaction:
             db.execute("ROLLBACK")
         raise
+    touch_questions_stamp(db)
 
 
 def actor(args):
@@ -676,6 +688,7 @@ def cmd_import_questions(args):
         if db.in_transaction:
             db.execute("ROLLBACK")
         raise
+    touch_questions_stamp(db)
     emit({"project": args.project, "questions": db.execute(
         "SELECT COUNT(*) FROM questions WHERE project=?", (args.project,)).fetchone()[0]})
 
@@ -733,6 +746,7 @@ def cmd_ask(args):
         version = row["version"] + 1
         db.execute("""UPDATE questions SET title=?, body=?, status=?, version=?, updated_by=?
                       WHERE project=? AND qid=?""", (title, new_body, status, version, who, args.project, args.qid))
+    touch_questions_stamp(db)
     emit({"project": args.project, "qid": args.qid, "status": status, "version": version})
 
 
@@ -757,6 +771,7 @@ def cmd_rule(args):
         db.execute("""UPDATE questions SET ruling=?, status='ANSWERED', answered_at=?, version=?,
                       updated_by=? WHERE project=? AND qid=?""", (ruling, stamp, version, who, args.project, args.qid))
         status = "ANSWERED"
+    touch_questions_stamp(db)
     emit({"project": args.project, "qid": args.qid, "status": status, "version": version})
 
 

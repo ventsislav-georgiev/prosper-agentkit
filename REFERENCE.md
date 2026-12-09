@@ -63,7 +63,9 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   `--expect-version` and refuses a stale one with exit 3, and needs a writer name (`--actor` or `LEDGER_ACTOR`).
   `todo.py plan <project>` also writes the heartbeat stamp `heartbeat/<DCH_SESSION>.stamp` in the kit's state folder
   (the time, mtime = last plan; nothing without `DCH_SESSION`, for a name outside `[0-9A-Za-z._-]{1,64}`, or when the
-  write fails), which `dch-bridge` reads.
+  write fails), which `dch-bridge` reads. After every committed write to the questions table (`ask`, `rule`,
+  `import-questions`, the schema migration) it also touches `<database file>.questions.stamp` (created if absent, mtime = last
+  question change, failures ignored), so a watcher can wait on question changes only.
   `memory.py` keeps Claude Code memory notes in the same database and rewrites the matching file under
   `~/.claude/projects/<project>/memory/` on every write. The database is `ledger.sqlite3` in the kit's state folder;
   set `LEDGER_DB` (or `KIT_LEDGER_DB`; `LEDGER_DB` wins) to a file path to use another one. Run either with `--help` for the commands.
