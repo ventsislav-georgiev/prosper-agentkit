@@ -16,6 +16,7 @@ Reorder: todo.py move <project> <id> (--before <id> | --after <id> | --top | --b
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -129,6 +130,18 @@ CREATE TABLE IF NOT EXISTS questions (
   session TEXT,                -- the asking session (--session or DCH_SESSION); NULL when unknown
   PRIMARY KEY (project, qid)
 );
+CREATE TABLE IF NOT EXISTS schedules (  -- recurring session jobs, re-armed from `plan` after a restart
+  project TEXT NOT NULL,
+  name TEXT NOT NULL,
+  cron TEXT NOT NULL,          -- 5 fields, local time, as CronCreate takes it
+  prompt TEXT NOT NULL,        -- the full prompt text, or the absolute path of a prompt file
+  prompt_kind TEXT NOT NULL DEFAULT 'text' CHECK(prompt_kind IN ('text','file')),
+  prompt_sha256 TEXT,          -- a prompt file's sha256 at add (NULL for text); a mismatch is [SCHEDULE CHANGED]
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  last_run_at TEXT,            -- stamped by `schedule ran`, which the job's prompt calls first
+  PRIMARY KEY (project, name)
+);
 CREATE INDEX IF NOT EXISTS entries_status ON entries(project, status);
 CREATE INDEX IF NOT EXISTS events_entry ON events(project, entry_id, id);
 """
@@ -162,22 +175,31 @@ def touch_questions_stamp(db):
 
 
 def migrate(db):
-    """Add questions.session to a table made before it, once. Idempotent; safe on a live DB."""
-    if "session" in {r["name"] for r in db.execute("PRAGMA table_info(questions)")}:
+    """Add columns to tables made before them, once each. Idempotent; safe on a live DB:
+    questions.session, and schedules.prompt_sha256 (left NULL, so a file row added before it shows CHANGED)."""
+    def cols(table):
+        return {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
+    if "session" in cols("questions") and "prompt_sha256" in cols("schedules"):
         return
+    questions = False
     db.execute("BEGIN IMMEDIATE")
     try:
-        if "session" not in {r["name"] for r in db.execute("PRAGMA table_info(questions)")}:  # a racing process
+        if "session" not in cols("questions"):  # re-checked under the lock: a racing process
             db.execute("ALTER TABLE questions ADD COLUMN session TEXT")
             # Backfill: only `rule` writes a ruling and it overwrites updated_by, so a row with no ruling
             # was last written by `ask`, whose actor is LEDGER_ACTOR or DCH_SESSION. The rest stay NULL.
             db.execute("UPDATE questions SET session=updated_by WHERE ruling=''")
+            questions = True
+        if "prompt_sha256" not in cols("schedules"):
+            # No backfill: hashing the file now would bless whatever it holds today.
+            db.execute("ALTER TABLE schedules ADD COLUMN prompt_sha256 TEXT")
         db.execute("COMMIT")
     except BaseException:
         if db.in_transaction:
             db.execute("ROLLBACK")
         raise
-    touch_questions_stamp(db)
+    if questions:
+        touch_questions_stamp(db)
 
 
 def actor(args):
@@ -417,6 +439,8 @@ def cmd_plan(args):
         if r["status"] == "PARKED":
             line += " | " + last_status(r["body"])
         print(line)
+    for line in schedule_lines(db, name):
+        print(line)
     print(f"-- removed in the last {args.removed_days} days (DROPPED), each needs the operator's word in its line:")
     for r in db.execute("SELECT * FROM entries WHERE project=? AND status='DROPPED' ORDER BY ord", (name,)):
         if days(r["updated_at"]) <= args.removed_days:
@@ -424,7 +448,12 @@ def cmd_plan(args):
     print("-- sweep: [UNBLOCKED] dispatch it or correct its blockers. [IDLE] no worker or review is live: "
           "dispatch it, or set it OPEN with what is built and what is left. PARKED: if the condition in its "
           "line has passed, set it OPEN. A phase that exists only inside another entry's text gets its own "
-          "entry (create --after <parent>). Work the list top down; say so when you take a later entry first.")
+          "entry (create --after <parent>). Work the list top down; say so when you take a later entry first. "
+          "[SCHEDULE]: at session start, and on [SCHEDULE STALE], re-arm with CronCreate (prompts in `todo.py "
+          "schedule list <project>`; a prompt-file: 'Read <path> and follow it') only a schedule added by this "
+          "session's own name or one the operator asked for; take any other to the operator first (todo.py ask), "
+          "never straight to CronCreate, and show a [SCHEDULE CHANGED] one (its prompt file was edited or is gone "
+          "since the add) to the operator before re-arming it.")
 
 
 def get_entry(db, project, entry_id):
@@ -786,6 +815,213 @@ def cmd_questions(args):
         sql += " AND status=?"
         params.append(args.status)
     emit([dict(r) for r in db.execute(sql + " ORDER BY rowid", params)])
+
+
+# --- schedules: recurring session jobs (CronCreate dies with its session; the ledger does not).
+
+CRON_FIELDS = (("minute", 0, 59), ("hour", 0, 23), ("day of month", 1, 31), ("month", 1, 12), ("day of week", 0, 7))
+STALE_GRACE = timedelta(minutes=15)  # a recurring CronCreate job may fire some minutes late
+
+
+def parse_cron(expr):
+    """5-field cron -> (minutes, hours, doms, months, dows, dom_any, dow_any) as sets; ValueError when malformed.
+    Supports *, n, a-b, */s, a-b/s and comma lists; day of week 0-7 (0 and 7 are Sunday)."""
+    parts = expr.split()
+    if len(parts) != 5:
+        raise ValueError(f"cron needs 5 fields, got {len(parts)}: {expr!r}")
+    sets = []
+    for part, (label, lo, hi) in zip(parts, CRON_FIELDS):
+        vals = set()
+        for item in part.split(","):
+            m = re.fullmatch(r"(\*|\d+(?:-\d+)?)(?:/(\d+))?", item)
+            if not m:
+                raise ValueError(f"bad {label} field: {part!r}")
+            rng, step = m.group(1), int(m.group(2) or 1)
+            a, b = (lo, hi) if rng == "*" else (int(rng.split("-")[0]), int(rng.split("-")[-1]))
+            if m.group(2) and "-" not in rng and rng != "*":
+                b = hi  # n/s means n, n+s, ... up to the field's end
+            if not (lo <= a <= b <= hi) or step < 1:
+                raise ValueError(f"bad {label} field: {part!r}")
+            vals.update(range(a, b + 1, step))
+        sets.append(vals)
+    sets[4] = {d % 7 for d in sets[4]}
+    return (*sets, parts[2] == "*", parts[4] == "*")
+
+
+def cron_fires(expr, after, until, limit):
+    """Up to `limit` fire times in (after, until], naive local datetimes, earliest first."""
+    mins, hours, doms, months, dows, dom_any, dow_any = parse_cron(expr)
+    out = []
+    day = after.replace(hour=0, minute=0, second=0, microsecond=0)
+    while day <= until and len(out) < limit:
+        dom_ok, dow_ok = day.day in doms, (day.weekday() + 1) % 7 in dows
+        # Cron: when both day fields are restricted, a day matching either one fires.
+        if day.month in months and (dom_ok and dow_ok if dom_any or dow_any else dom_ok or dow_ok):
+            for h in sorted(hours):
+                for mi in sorted(mins):
+                    t = day.replace(hour=h, minute=mi)
+                    if after < t <= until:
+                        out.append(t)
+                        if len(out) >= limit:
+                            return out
+        day += timedelta(days=1)
+    return out
+
+
+def schedule_stale(expr, last, now_local):
+    """Stale when the cron should have fired at least twice since `last` (both fires past the grace):
+    about twice its period, and a weekday or hour-ranged cron does not count the hours it never fires in.
+    Anything unreadable is not stale."""
+    try:
+        return len(cron_fires(expr, last, now_local - STALE_GRACE, 2)) >= 2
+    except (ValueError, OverflowError):
+        return False
+
+
+def local_naive(stamp):
+    then = datetime.fromisoformat(stamp)
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=timezone.utc)
+    return then.astimezone().replace(tzinfo=None)
+
+
+def file_sha256(path):
+    """The file's sha256, or None when it is missing or unreadable."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def prompt_file_state(r):
+    """None for a text prompt; else 'unchanged', 'edited since add' or 'missing' (a row without a stored hash,
+    made before the column existed, counts as edited: nothing vouches for what the file holds)."""
+    if r["prompt_kind"] != "file":
+        return None
+    current = file_sha256(r["prompt"])
+    if current is None:
+        return "missing"
+    return "unchanged" if current == r["prompt_sha256"] else "edited since add"
+
+
+def plain(value):
+    """A ledger string as one safe token in a plan line: as-is when plain, else JSON-quoted (no newline gets through)."""
+    return value if re.fullmatch(r"[\w.@:/+~-]+", value or "") else json.dumps(value, ensure_ascii=False)
+
+
+def schedule_lines(db, project, now_local=None):
+    now_local = now_local or datetime.now()
+    lines = []
+    for r in db.execute("SELECT * FROM schedules WHERE project=? ORDER BY name", (project,)):
+        head = (f"{r['name']} cron '{r['cron']}' last run {r['last_run_at'] or 'never'} "
+                f"added by {plain(r['created_by'])}")
+        state = prompt_file_state(r)
+        if state in ("missing", "edited since add"):
+            lines.append(f"[SCHEDULE CHANGED] {head} | prompt-file {plain(r['prompt'])} {state}")
+            continue
+        try:
+            stale = schedule_stale(r["cron"], local_naive(r["last_run_at"] or r["created_at"]), now_local)
+        except ValueError:
+            stale = False
+        if not stale:
+            lines.append(f"[SCHEDULE] {head}")
+            continue
+        prompt = ("prompt-file " + plain(r["prompt"]) if state
+                  else "prompt " + json.dumps(r["prompt"], ensure_ascii=False))
+        lines.append(f"[SCHEDULE STALE] {head} | {prompt}")
+    return lines
+
+
+def schedule_out(r):
+    out = {k: r[k] for k in ("project", "name", "cron", "prompt", "prompt_kind", "prompt_sha256",
+                             "created_by", "created_at", "last_run_at")}
+    state = prompt_file_state(r)
+    out["prompt_file_matches"] = None if state is None else state == "unchanged"
+    return out
+
+
+def schedule_event(db, project, name, who, action, payload):
+    db.execute("INSERT INTO events(project,entry_id,version,occurred_at,actor,action,payload) VALUES(?,?,?,?,?,?,?)",
+               (project, f"schedule:{name}", 1, now(), who, action, json.dumps(payload, ensure_ascii=False)))
+
+
+def get_schedule(db, project, name):
+    row = db.execute("SELECT * FROM schedules WHERE project=? AND name=?", (project, name)).fetchone()
+    if not row:
+        raise SystemExit(f"error: {project} has no schedule {name!r}")
+    return row
+
+
+def cmd_schedule_add(args):
+    who = actor(args)
+    try:
+        parse_cron(args.cron)
+    except ValueError as e:
+        raise SystemExit(f"error: {e}")
+    if not re.fullmatch(r"[0-9A-Za-z._-]{1,64}", args.name):
+        raise SystemExit("error: a schedule name is 1-64 of [0-9A-Za-z._-]")
+    if args.prompt_file:
+        path = Path(args.prompt_file).expanduser().resolve()
+        if not path.is_file():
+            raise SystemExit(f"error: no prompt file {path}")
+        prompt, kind, sha = str(path), "file", file_sha256(path)
+        if sha is None:
+            raise SystemExit(f"error: cannot read prompt file {path}")
+    else:
+        if not args.prompt.strip():
+            raise SystemExit("error: --prompt is empty")
+        prompt, kind, sha = args.prompt, "text", None
+    cron = " ".join(args.cron.split())
+    db = connect()
+    name = resolve(db, args.project)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if db.execute("SELECT 1 FROM schedules WHERE project=? AND name=?", (name, args.name)).fetchone():
+            raise SystemExit(f"error: {name} already has a schedule {args.name!r}; remove it first")
+        db.execute("""INSERT INTO schedules(project,name,cron,prompt,prompt_kind,prompt_sha256,created_by,created_at)
+                      VALUES(?,?,?,?,?,?,?,?)""", (name, args.name, cron, prompt, kind, sha, who, now()))
+        schedule_event(db, name, args.name, who, "schedule:add",
+                       {"cron": cron, "prompt": prompt, "prompt_kind": kind, "prompt_sha256": sha})
+        row = get_schedule(db, name, args.name)
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+    emit(schedule_out(row))
+
+
+def cmd_schedule_list(args):
+    db = connect()
+    name = resolve(db, args.project)
+    emit([schedule_out(r) for r in db.execute("SELECT * FROM schedules WHERE project=? ORDER BY name", (name,))])
+
+
+def cmd_schedule_remove(args):
+    who = actor(args)
+    db = connect()
+    name = resolve(db, args.project)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        row = get_schedule(db, name, args.name)
+        db.execute("DELETE FROM schedules WHERE project=? AND name=?", (name, args.name))
+        schedule_event(db, name, args.name, who, "schedule:remove", schedule_out(row))
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+    emit({"project": name, "name": args.name, "removed": True})
+
+
+def cmd_schedule_ran(args):
+    actor(args)
+    db = connect()
+    name = resolve(db, args.project)
+    stamp = now()
+    if db.execute("UPDATE schedules SET last_run_at=? WHERE project=? AND name=?", (stamp, name, args.name)).rowcount != 1:
+        raise SystemExit(f"error: {name} has no schedule {args.name!r}")
+    emit({"project": name, "name": args.name, "last_run_at": stamp})
 
 
 # --- stats: read-only velocity metrics over the event log (schema 1; see `stats --help`).
@@ -1389,6 +1625,33 @@ def parser():
     q.add_argument("--hud", action="store_true", help="print only the one-line HUD summary")
     q.add_argument("--spend", help="spend-report entries file (default $KIT_STATE_DIR/spend/entries.json when present)")
     q.set_defaults(func=cmd_stats)
+
+    q = sub.add_parser("schedule", help="recurring session jobs, kept so a restarted session re-arms them from `plan`")
+    ssub = q.add_subparsers(dest="schedule_command", required=True)
+    s = ssub.add_parser("add", help="record a recurring job: its cron and its prompt (text or a prompt file)")
+    s.add_argument("project")
+    s.add_argument("name")
+    s.add_argument("--cron", required=True, help="5 fields, local time, as CronCreate takes it")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--prompt", help="the job's full prompt; it should call `todo.py schedule ran <project> <name>` first")
+    g.add_argument("--prompt-file", help="a file holding the prompt (stored as an absolute path with its sha256; "
+                   "`plan` flags [SCHEDULE CHANGED] once the file is edited or gone)")
+    s.add_argument("--actor")
+    s.set_defaults(func=cmd_schedule_add)
+    s = ssub.add_parser("list", help="every job as JSON: prompts, created_by, a prompt file's stored sha256 and "
+                        "prompt_file_matches")
+    s.add_argument("project")
+    s.set_defaults(func=cmd_schedule_list)
+    s = ssub.add_parser("remove", help="delete a job; the removal is recorded as an event")
+    s.add_argument("project")
+    s.add_argument("name")
+    s.add_argument("--actor")
+    s.set_defaults(func=cmd_schedule_remove)
+    s = ssub.add_parser("ran", help="stamp the job's last run (its prompt calls this first)")
+    s.add_argument("project")
+    s.add_argument("name")
+    s.add_argument("--actor")
+    s.set_defaults(func=cmd_schedule_ran)
 
     sub.add_parser("projects").set_defaults(func=cmd_projects)
 

@@ -3,7 +3,7 @@ id          = "io.github.ventsislav-georgiev.prosper-agentkit"
 name        = "prosper-agentkit"
 title       = "Prosper Agent Kit"
 description = "Guard hooks, safe defaults and named workers for Claude Code."
-version     = "0.4.29"
+version     = "0.4.30"
 author      = "Ventsislav Georgiev"
 license     = "MIT"
 
@@ -89,6 +89,15 @@ kind     = "claude-md"
 source   = "rules/removeguard.md"
 position = "bottom"
 needs    = ["removeguard-hook"]
+
+[[contributes.kit.pieces]]
+id      = "cdguard-hook"
+kind    = "hook"
+event   = "PreToolUse"
+matcher = "Bash"
+run     = "hooks/cdguard.sh"
+timeout = 10
+on_error = "deny"
 
 [[contributes.kit.pieces]]
 id   = "prodguard-tools"

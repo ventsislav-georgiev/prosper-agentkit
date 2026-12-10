@@ -4,6 +4,8 @@
 #
 # Usage: pr-watch.sh <pr-number|url> [owner/repo] [local-repo-dir]
 #        pr-watch.sh --detach <pr-number|url> [owner/repo] [local-repo-dir]
+#        pr-watch.sh --follow <log | pr-number|url [owner/repo]>
+#        pr-watch.sh --threads <pr-number|url> [owner/repo]
 #        pr-watch.sh --audit [owner]
 #
 # Exits 0 once merged or closed, 3 when the author owes the next action (named on the last line): new review comments,
@@ -14,9 +16,14 @@
 #
 # --detach starts the same watch in its own session (nohup, setsid, stdin from /dev/null), appending to
 # $KIT_STATE_DIR/pr-watch/<owner>/<repo>/<n>.log, prints the pid and the log path, and exits 0. It outlives the shell,
-# the Monitor and the session that started it, so a Monitor expiry never stops a merge: follow the log with
-# `tail -n +1 -F <log>`. A PR that already has a live watcher gets none; its log path is printed. Each detached run
+# the Monitor and the session that started it, so a Monitor expiry never stops a merge: follow it with --follow (or
+# a Monitor on `tail -n +1 -F <log>` for every line live). A PR that already has a live watcher gets none; its log path is printed. Each detached run
 # starts a fresh log; the previous run's is kept as <log>.1.
+#
+# --follow blocks until the detached watch's log gets its end line, printing its last PR_WATCH_FOLLOW_TAIL (150) lines
+# and every new one, then exits with the watch's own code (0 merged/closed, 3 the author owes the line above). Run it as one background command: it
+# notifies once, has no Monitor cap, and exits 1 when the watch died without an end line. Given a PR, it follows that
+# PR's log. --threads prints every unresolved review thread of a PR once: id, path:line, opener, first line.
 #
 # --audit lists your open PRs (under owner, or everywhere) that are draft, CHANGES_REQUESTED, hold unresolved threads,
 # are DIRTY or red, or have no live watcher (a running `pr-watch.sh <n> <owner/repo>` or `pr-watch.sh <url>`; a green
@@ -76,15 +83,21 @@ audit() {
 # The detached watch's log: one per owner/repo/number under the kit's state folder.
 watch_log() { echo "${KIT_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/prosper-agentkit}/pr-watch/$1/$2.log"; }
 
-detach() {
-  local pr="${1:-}" repo="${2:-}" num key dir logf live pid self
-  num="${pr##*/}"
-  [[ "$pr" =~ ([^/]+/[^/]+)/pull/[0-9]+$ ]] && repo="${repo:-${BASH_REMATCH[1]}}"
+# target <flag usage> <pr-number|url> [owner/repo]: sets num and repo (the caller's locals), or says why not (64).
+target() {
+  num="${2##*/}"
+  repo="${3:-}"
+  [[ "$2" =~ ([^/]+/[^/]+)/pull/[0-9]+$ ]] && repo="${repo:-${BASH_REMATCH[1]}}"
   [[ -n "$repo" ]] || repo=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null)
   if [[ ! "$num" =~ ^[0-9]+$ || "$repo" != */* ]]; then
-    echo "usage: ${0##*/} --detach <pr-number|url> [owner/repo] [local-repo-dir] (no PR number or owner/repo resolved)" >&2
+    echo "usage: ${0##*/} $1 (no PR number or owner/repo resolved)" >&2
     return 64
   fi
+}
+
+detach() {
+  local pr="${1:-}" repo num key dir logf live pid self
+  target "--detach <pr-number|url> [owner/repo] [local-repo-dir]" "$pr" "${2:-}" || return
   key="$repo#$num"
   logf=$(watch_log "$repo" "$num")
   dir="${logf%/*}"
@@ -107,6 +120,97 @@ detach() {
   echo "log: $logf"
 }
 
+# Every unresolved thread, not only the ones new since the last poll: a fix-up dispatched with only the new ids left
+# an older batch open for a round. One line each: id, path:line, opener, the comment's first line. Held threads
+# (PR_WATCH_HELD_THREADS) are listed and marked. Prints nothing and fails when the query fails.
+# shortcut: the opener's first comment only; replies are not read.
+thread_lines() {
+  local out
+  out=$(gh api graphql --paginate -f o="${1%%/*}" -f n="${1##*/}" -F p="$2" \
+    -f query='query($o:String!,$n:String!,$p:Int!,$endCursor:String){repository(owner:$o,name:$n){pullRequest(number:$p){reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id isResolved path line originalLine comments(first:1){nodes{author{login} body}}}}}}}' \
+    -q '((env.PR_WATCH_HELD_THREADS // "") | split(",")) as $held
+        | .data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not)
+        | "    \(.id) \(.path // "-"):\(.line // .originalLine // 0) \(.comments.nodes[0].author.login // "-"): "
+          + (((.comments.nodes[0].body // "") | split("\n") | map(select(length > 0 and (startswith("<!--") | not))))[0] // "" | .[0:160])
+          + (if (.id as $i | $held | index($i)) then " (held open by agreement)" else "" end)' 2>/dev/null) || return 1
+  [[ -n "$out" ]] && echo "$out"
+  return 0
+}
+
+# --threads: the list once, headed by the count.
+threads_once() {
+  local num repo lines n
+  target "--threads <pr-number|url> [owner/repo]" "${1:-}" "${2:-}" || return
+  lines=$(thread_lines "$repo" "$num") || { echo "pr-watch: the threads query for $repo#$num failed"; return 1; }
+  n=0; [[ -n "$lines" ]] && n=$(wc -l <<<"$lines" | tr -d ' ')
+  echo "$repo#$num: $n unresolved review thread(s)"
+  [[ -n "$lines" ]] && echo "$lines"
+  return 0
+}
+
+# --follow: one background command per detached watch instead of a Monitor tail with its 30-minute cap, which one
+# session re-armed 7 times in a day at a turn each. It prints the log (its last 150 lines when longer), then each line as it
+# lands, and exits with the code on the watch's end line. A watch gone without that line (SIGKILL, a reboot) exits 1, never
+# blocks forever.
+ended_rc() { sed -n 's/.* detached watch ended, exit \([0-9]*\).*/\1/p' | tail -1; }
+
+follow() {
+  local arg="${1:-}" num repo logf n=0 total rc="" pid started=$SECONDS chunk
+  if [[ -f "$arg" ]]; then
+    logf="$arg"
+  else
+    target "--follow <log | pr-number|url [owner/repo]>" "$arg" "${2:-}" || return
+    logf=$(watch_log "$repo" "$num")
+    [[ -f "$logf" ]] || { echo "pr-watch: no detached watch log for $repo#$num ($logf); arm one with --detach"; return 1; }
+  fi
+  # A multi-day log is long: the first read shows only its last PR_WATCH_FOLLOW_TAIL lines (default 150), then every
+  # new line streams, so the thread list and the end line still show in full.
+  local cap="${PR_WATCH_FOLLOW_TAIL:-150}"
+  total=$(wc -l <"$logf" 2>/dev/null | tr -d ' ')
+  if [[ ${total:-0} -gt $cap ]]; then
+    n=$((total - cap))
+    echo "… $n earlier lines not shown; full log: $logf"
+  fi
+  while true; do
+    total=$(wc -l <"$logf" 2>/dev/null | tr -d ' ')
+    total=${total:-0}
+    [[ $total -lt $n ]] && n=0   # a re-detach moved the old run's log to .1; this is a new run, read it whole
+    if [[ $total -gt $n ]]; then
+      chunk=$(sed -n "$((n + 1)),${total}p" "$logf")
+      echo "$chunk"
+      rc=$(ended_rc <<<"$chunk")
+      n=$total
+      [[ -n "$rc" ]] && return "$rc"
+    fi
+    pid=$(sed -n 's/.* detached watch started (pid \([0-9]*\))$/\1/p' "$logf" 2>/dev/null | tail -1)
+    if [[ -n "$pid" ]]; then
+      if ! kill -0 "$pid" 2>/dev/null || [[ " $(ps -o args= -p "$pid" 2>/dev/null) " != *pr-watch.sh* ]]; then
+        # The end line is written by the watch's EXIT trap; read once more in case it landed after the count above.
+        chunk=$(sed -n "$((n + 1)),\$p" "$logf")
+        [[ -n "$chunk" ]] && echo "$chunk"
+        rc=$(ended_rc <<<"$chunk")
+        [[ -n "$rc" ]] && return "$rc"
+        echo "pr-watch: the detached watch (pid $pid) is gone and its log has no end line; re-arm it with --detach"
+        return 1
+      fi
+    elif [[ $((SECONDS - started)) -gt 60 ]]; then
+      echo "pr-watch: $logf names no running watch; arm one with --detach"
+      return 1
+    fi
+    sleep "${PR_WATCH_FOLLOW_INTERVAL:-10}"
+  done
+}
+
+if [[ "${1:-}" == --follow ]]; then
+  shift
+  follow "$@"
+  exit
+fi
+if [[ "${1:-}" == --threads ]]; then
+  shift
+  threads_once "$@"
+  exit
+fi
 if [[ "${1:-}" == --audit ]]; then
   audit "${2:-}"
   exit
@@ -118,7 +222,7 @@ if [[ "${1:-}" == --detach ]]; then
 fi
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: ${0##*/} <pr-number|url> [owner/repo] [local-repo-dir] | --detach <pr> [owner/repo] [dir] | --audit [owner]" >&2
+  echo "usage: ${0##*/} <pr-number|url> [owner/repo] [local-repo-dir] | --detach <pr> [owner/repo] [dir] | --follow <log|pr> | --threads <pr> | --audit [owner]" >&2
   exit 64
 fi
 PR="$1"
@@ -155,7 +259,7 @@ log() { echo "$(date -u +%H:%M:%SZ) PR $PR $*"; }
 trap '' URG PIPE
 for _sig in TERM INT QUIT HUP; do
   # shellcheck disable=SC2064 # $_sig must expand now, at trap-installation time
-  trap "log 'watch ending on SIG$_sig'; exit 0" "$_sig"
+  trap "ended_how='stopped by SIG$_sig, not merged'; log 'watch ending on SIG$_sig'; exit 0" "$_sig"
 done
 unset _sig
 
@@ -284,8 +388,22 @@ ci_red_exit() {
 
 # The watch ends with the next action as its last line: a caller learns only that the watch ended.
 owe() {
+  [[ "${unresolved:-0}" -gt 0 || -n "${owe_threads:-}" ]] && log_threads
   log "ending the watch: $*"
   exit 3
+}
+
+# Before an exit over threads: the total and every unresolved thread, so the fix-up covers all of them at once.
+log_threads() {
+  local lines n=0
+  if lines=$(thread_lines "$REPO" "$PR_NUM"); then
+    [[ -n "$lines" ]] && n=$(wc -l <<<"$lines" | tr -d ' ')
+    log "$n unresolved review thread(s) in all, not only the new ones (also: ${0##*/} --threads $PR_NUM $REPO):"
+    [[ -n "$lines" ]] && echo "$lines"
+  else
+    log "unresolved review threads: the list query failed; read them with ${0##*/} --threads $PR_NUM $REPO"
+  fi
+  return 0
 }
 
 # What the comments say, not how many there are.
@@ -365,6 +483,7 @@ stuck_report() {
   elif [[ "$mss" == DIRTY ]]; then
     owes "STUCK ${mins}m: merge conflict with the base branch — merge or rebase and push"
   elif [[ "${unresolved:-0}" -gt 0 ]]; then
+    owe_threads=1
     owes "STUCK ${mins}m: waiting on the AUTHOR — ${_rest}, ${unresolved} unresolved thread(s); reply, resolve, then push"
   elif [[ "$_rest" == CHANGES_REQUESTED ]]; then
     # A CHANGES_REQUESTED review outlives the comments it was made of: resolving every thread does not dismiss it,
@@ -401,6 +520,7 @@ stuck_report() {
     log "STUCK ${mins}m: waiting on a CODEOWNERS approval${teams:+ from $teams} — not owed by the author"
   elif [[ "$mss" == BLOCKED && "$_rest" == APPROVED && -z "${PR_WATCH_HELD_THREADS:-}" ]]; then
     # Approved and green yet blocked: the branch rule wants every conversation resolved, and the thread count missed one.
+    owe_threads=1
     owes "STUCK ${mins}m: BLOCKED with green checks and an approval — resolve every review thread, then restart the watcher"
   elif [[ "${draft_reviewers:-}" == true\ * ]]; then
     # mergeable_now sets draft_reviewers as a side effect on every poll, so a draft reaches here named.
@@ -522,7 +642,8 @@ if [[ -n "${PR_WATCH_DETACHED:-}" ]]; then
   log "detached watch started (pid $$)"
   # The log's last line says how the watch ended; on exit 3 the line above it is the next action.
   # shellcheck disable=SC2154 # _rc is assigned inside the trap string
-  trap '_rc=$?; case $_rc in 0) log "detached watch ended, exit 0 (merged, closed or stopped)" ;;
+  # ended_how: MERGED or CLOSED from the last state read, or the signal that stopped it; a stop is not a merge.
+  trap '_rc=$?; case $_rc in 0) log "detached watch ended, exit 0 (${ended_how:-merged, closed or stopped})" ;;
     3) log "detached watch ended, exit 3 (the line above is the next action)" ;; *) log "detached watch ended, exit $_rc" ;; esac' EXIT
 elif [[ "$REPO" == */* ]]; then
   # A plain run (an old habit, a Monitor re-arm) must not kill the detached watch and then die at its own cap: it
@@ -558,6 +679,9 @@ review_missing_seen=""
 prev_unresolved=0
 cr_author="-"
 polled=0
+recovered=""
+owe_threads=""
+ended_how=""
 
 while true; do
   s=$(gh pr view "$PR" "${R[@]}" --json state,mergeStateStatus,reviewDecision,headRefOid,isDraft \
@@ -570,6 +694,10 @@ while true; do
     command sleep "$INTERVAL"
     continue
   fi
+  # The unreadable line is said every STUCK_POLLS failed reads; once said, the first good read says so too. Without it
+  # a read that came back on the same state logged nothing (the state line prints only on a change), and a watch that
+  # said "unreadable for 30m" stayed silent for 3 hours after gh recovered.
+  [[ $query_fails -ge $STUCK_POLLS ]] && recovered=$((query_fails * INTERVAL / 60))
   query_fails=0
   [[ $cooldown -gt 0 ]] && cooldown=$((cooldown - 1))
 
@@ -641,7 +769,13 @@ while true; do
       line="$line — new comment"
     fi
   fi
-  if [[ "$sig" != "$prev" ]]; then
+  if [[ -n "${recovered:-}" ]]; then
+    log "readable again after ${recovered}m unreadable: $line"
+    prev="$sig"
+    prev_comment="${newest_comment:-0}"
+    stuck=0
+    recovered=""
+  elif [[ "$sig" != "$prev" ]]; then
     log "$line"
     prev="$sig"
     prev_comment="${newest_comment:-0}"
@@ -649,6 +783,19 @@ while true; do
   else
     stuck=$((stuck + 1))
   fi
+
+  # MERGED or CLOSED ends the watch before anything else can: the new-comments exit below once ran first, so a PR
+  # merged while the AI reviewer posted its last round logged "MERGED ... unresolved=3" and then ended with exit 3
+  # (the author owes a reply), and the session read the watch as not merged. Comments that land with the merge are
+  # still shown, for a follow-up.
+  case "$s" in MERGED*|CLOSED*)
+    ended_how="${s%% *}"
+    if [[ -n "$seen_comment" && "${newest_comment:-0}" -gt "$seen_comment" ]]; then
+      log "new review comment(s) on the ${ended_how} PR (a follow-up, if any, goes in a new PR):"
+      report_comments "$seen_comment"
+    fi
+    exit 0 ;;
+  esac
 
   # Three states the line shows but does not explain, each said once per head so the explanation lands with the
   # transition and not on every poll after it.
@@ -691,13 +838,12 @@ while true; do
     report_comments "$seen_comment"
     seen_comment="$newest_comment"
     if [[ "${unresolved:-0}" -gt 0 ]]; then
+      log_threads
       log "ending the watch: the author owes a reply. Answer the comments above, resolve the threads, push, then restart the watcher."
       exit 3
     fi
   fi
   [[ -z "$seen_comment" || "${newest_comment:-0}" -gt "$seen_comment" ]] && seen_comment="${newest_comment:-0}"
-
-  case "$s" in MERGED*|CLOSED*) exit 0 ;; esac
 
   # Owed by the author from the first sight: waiting out a stuck window on these only delayed the news.
   [[ "$is_draft" == true ]] && owe "draft; mark it ready: gh pr ready $PR_NUM -R $REPO"

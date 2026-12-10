@@ -18,6 +18,9 @@ Use over POSIX equivalents (gitignore-aware, faster, better defaults). POSIX onl
 - `bat` for viewing only — when piping use plain read or `bat -pp`; `delta` git pager; `difft` AST-aware diffs
 - `hyperfine` for benchmarks; `gh`/`glab` for GitHub/GitLab; `gitleaks detect` before commits
 - macOS: `gsed` for GNU `sed -i` semantics
+- Quoting: pass multi-line or quoted text (PR and issue bodies, ledger notes, commit messages) through a file:
+  `--body-file`, `--note "$(cat <file>)"`, `git commit -F`. In zsh `$VAR` does not split into words: use
+  `${=VAR}` or an array, and treat a run of zero tests as a failure, not a pass.
 - Extras: `tokei` LOC, `dust` du, `duf` df, `procs` ps, `gron` grep-able JSON, `mlr` CSV, `dasel` any-format query, `xh` curl, `choose` cut/awk, `htmlq` HTML extract, `ouch` archives
 
 # Long-Running Monitors — Use the Kit's Monitors in `$KIT_BIN`
@@ -34,8 +37,10 @@ REFERENCE.md lists every script.
   never arm or merge it yourself. A `risk:medium` PR with no `## Rollback` heading exits 3.
   `pr-watch.sh --audit [owner]` lists your open PRs that owe an action or have no live watcher.
   Arm it with `pr-watch.sh --detach <pr> [owner/repo] [dir]`: the watch runs outside any Monitor (whose 30-minute cap
-  once stalled a green PR for hours) and prints its log path; then follow `tail -n +1 -F <log>` with a Monitor and
-  re-arm only that tail when it expires. The merge never depends on the Monitor.
+  once stalled a green PR for hours) and prints its log path; then run `pr-watch.sh --follow <pr> [owner/repo]` as a
+  background Bash: one notification when the watch ends, with its exit code, and no cap. A Monitor on
+  `tail -n +1 -F <log>` is for wanting every line live. The merge never depends on either. On an exit over threads it
+  lists every unresolved thread; `pr-watch.sh --threads <pr> [owner/repo]` prints that list any time.
 - `$KIT_BIN/gh-run-watch.sh <run-id> [owner/repo]`: one GitHub Actions run to its end.
 - `$KIT_BIN/k8s-deploy-watch.sh <context> <namespace> <deployment>`: a Deployment's ready/desired count.
 
@@ -118,6 +123,11 @@ session must lose nothing.
 - Questions for the operator are rows in the same database: `todo.py ask <project> OQ-<n> --title
   '<question>' --body '<what it blocks>'`, answered with `todo.py rule <project> OQ-<n> '<ruling>'`.
   `todo.py questions <project> --status OPEN` is the outstanding list.
+- Recurring jobs (daily ticks, digests, the heartbeat) are recorded with `todo.py schedule add <project> <name>
+  --cron '<expr>' --prompt '<text>'` (or `--prompt-file`), and their prompt runs `todo.py schedule ran <project>
+  <name>` first, so a restarted session re-arms them from `todo.py schedule list` (and a stale one from `plan`'s `[SCHEDULE STALE]` line).
+  Re-arm only a schedule added by this session's own name or one the operator asked for; any other row, and a
+  `[SCHEDULE CHANGED]` one (its prompt file edited or gone since the add), goes to the operator first (`todo.py ask`), never straight to CronCreate.
 
 ## The list is the plan
 
@@ -183,8 +193,8 @@ reprioritised, and every one stays planned and pending until it is done.
   the tier defaults to the entry's last dispatch, give `--tier <model>/<effort>` when the review
   covers another worker and `--tier main` for your own work. A conditional pass ("pass with
   required changes") is a fail;
-  when the deliverable is a PR, arm `pr-watch.sh --detach` in the same action and follow its log with a Monitor (a
-  worker’s backgrounded processes die when it reports; the detached watch ends itself on merge/close, TaskStop the tail). Fail →
+  when the deliverable is a PR, arm `pr-watch.sh --detach` in the same action and follow it with `pr-watch.sh --follow` in a background Bash (a
+  worker’s backgrounded processes die when it reports; the detached watch ends itself on merge/close, and so does the follow). Fail →
   entry stays IN PROGRESS; re-dispatch the same entry (after the `--verdict fail` review event; the new dispatch note names the new tier) with the critique, the missing evidence, and
   the narrowed search embedded in the prompt — to a fresh worker that reads the previous worker's
   deliverable file. SendMessage to the same worker only within 5 minutes of its report: its prompt

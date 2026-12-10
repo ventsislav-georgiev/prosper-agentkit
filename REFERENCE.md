@@ -26,6 +26,7 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   substitution, a top-level or guarded folder, a session socket folder, or a git repo or worktree. Ordinary deletes
   pass. Needs `removeguard-tools`.
 - `removeguard-rules`: instruction text for safe recursive deletes. Needs `removeguard-hook`.
+- `cdguard-hook`: a `PreToolUse` hook for `Bash` that denies a top-level `cd` or `pushd` to any folder but the session's start folder (main session only; subagent calls pass, their `cd` does not persist) (Claude Code carries it into every later call); a `cd` in a subshell, a substitution, a quoted string or a heredoc passes, and so does one it cannot resolve.
 - `prodguard-tools`: guarded `gcloud`, `aws`, `kubectl`, `terraform` and `tofu` in the kit's bin folder. Each runs the
   next real binary on your PATH. Reads pass; a command that is not provably read-only and targets production (what
   your `prodguard.conf` lists) is refused with exit 77, and so is one whose target cannot be told. With no
@@ -85,6 +86,19 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   `ask --session <name>` records the asking session (default `$DCH_SESSION`, else none) in the question's `session`
   column; a re-ask keeps the first. `todo.py questions <project> [--status S] [--session <name>]` lists one session's
   questions. Rows made before the column get the asker from `updated_by` when they have no ruling, else none.
+  `todo.py schedule add <project> <name> --cron '<5 fields>' (--prompt <text> | --prompt-file <path>) [--actor <name>]`
+  records a recurring session job (unique per project and name; a bad cron, a missing file or a taken name is refused;
+  a prompt file's sha256 is stored with it);
+  `schedule list <project>` prints them as JSON (with `created_by`, `prompt_sha256` and `prompt_file_matches`, null
+  for a text prompt), `schedule remove <project> <name>` deletes one and records a
+  `schedule:remove` event, and `schedule ran <project> <name>` stamps `last_run_at` (the job's prompt calls it first).
+  `plan` prints one `[SCHEDULE] <name> cron '<cron>' last run <time|never> added by <created_by>` line per job after
+  the entries (no prompt; `schedule list` has the full prompts), and `[SCHEDULE STALE] ... | prompt <json text>|prompt-file <path>` once the cron (local time) should have fired twice since the last run,
+  15 minutes' grace each, so hours and days a cron never fires in do not count; an unreadable cron is never flagged.
+  A prompt file whose hash no longer matches, or that is gone, prints `[SCHEDULE CHANGED] ... | prompt-file <path>
+  edited since add|missing` instead (a row made before the hash column counts as edited); remove and re-add it once
+  the operator has read the file. A session re-arms only its own schedules (created_by is its name) and ones the
+  operator asked for; workers never run `schedule add` or `remove`.
   `todo.py stats (<project> | --all) [--since 7d|YYYY-MM-DD] [--by project|tier|actor] [--json] [--hud] [--spend <file>]`
   reports velocity over a window, read-only (exit 4 "no ledger at <path>" when the file is missing; nothing is
   created): closes, lead time (create to final DONE) and cycle time (first IN PROGRESS to final DONE), reopens,
@@ -261,7 +275,7 @@ piece: you can switch any piece off on the install sheet and keep the rest.
 - `allow-build`: 7 allow rules for build and test commands (`swift build`, `swift test`, `go test` and similar).
 - `allow-network`: 4 allow rules for `curl`, `wget`, `ssh` and `kubectl`.
 
-The three guard hooks are marked `on_error = "deny"`: when Prosper's kit runner cannot run one (bad arguments, `kit.env` missing or unsafe, input over 1 MiB, a failing `.pre` hook, a missing script), the tool call is blocked rather than let through. This needs Prosper 2.175.0-beta.50 or later.
+The four guard hooks are marked `on_error = "deny"`: when Prosper's kit runner cannot run one (bad arguments, `kit.env` missing or unsafe, input over 1 MiB, a failing `.pre` hook, a missing script), the tool call is blocked rather than let through. This needs Prosper 2.175.0-beta.50 or later.
 
 If a broken runner state blocks every `Bash` and `Monitor` call (each refusal ends with "blocked: this deny guard fails
 closed"), an agent's `Bash` is blocked too, so its only way out is `Edit` of `~/.claude/settings.json` (remove that
@@ -290,7 +304,8 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   approvals, so it exits 3 asking for a rerun by hand). It merges the pull request once it is approved, green with at least one reported check and has no
   requested reviewer (`AUTOMERGE=0` only watches; `MERGE_METHOD=merge|rebase|squash`, default `squash`). It exits 0
   when the pull request is merged or closed, and 3 when only the author can move it, with the next action on the last
-  line: new review comments on an unresolved thread, unresolved threads already open when the watch starts, a draft,
+  line (an exit over threads first lists every unresolved thread: id, `path:line`, opener, first line): new review
+  comments on an unresolved thread, unresolved threads already open when the watch starts, a draft,
   a merge conflict, CI red with a failed step or after its reruns are spent, changes requested, an approved green
   head still BLOCKED (a missed thread). With `ai_reviewer` set it also exits 3 when the bot reviewed clean without
   approving (over its auto-approve size), refused the pull request as too large (`ai_bounce_marker`), or left a
@@ -304,17 +319,28 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   neither is merged as before, with no extra line. Only the first 100 changed files are read. The settle window
   (`PR_WATCH_SETTLE`, default 60 s) counts from the head's latest check suite (a sha pushed elsewhere earlier carries old suites; the pull
   request's own must register too), or from the watch's first sight of the head while it has none, so a restarted
-  watch does not wait again.
+  watch does not wait again. MERGED or CLOSED ends the watch with 0 before any other exit, comments that land with
+  the merge included. After an `unreadable for Nm` line, the first good read logs `readable again after Nm
+  unreadable:` with the state.
 - `pr-watch.sh --detach <pr-number|url> [owner/repo] [local-repo-dir]`: the same watch started in its own session
   (nohup, setsid, stdin from `/dev/null`), so it outlives the shell, the Monitor and the session that started it. It
   appends to `$KIT_STATE_DIR/pr-watch/<owner>/<repo>/<n>.log` (folder 0700; without `KIT_STATE_DIR`,
   `${XDG_DATA_HOME:-~/.local/share}/prosper-agentkit`), prints the pid and the log path, and exits 0. Each run starts a fresh log (the previous run's moves to `<n>.log.1`), so a
   follower never shows an old run's end lines. A PR that already
-  has a live watcher gets none; its log path is printed. The log's last line says how the watch ended. A plain
+  has a live watcher gets none; its log path is printed. The log's last line says how the watch ended
+  (`exit 0 (MERGED)`, `(CLOSED)`, or `(stopped by SIGTERM, not merged)`). A plain
   `pr-watch.sh <n> <owner/repo>` run while that detached watch is live neither stops it nor watches: it logs
   `detached watcher live (pid N), following its log: <log>` and becomes `tail -n +1 -F <log>`. This is how to
-  arm it: follow the log with a Monitor (`tail -n +1 -F <log>`) and re-arm only that tail when it expires; the merge
-  never depends on it.
+  arm it; follow it with `--follow` below. The merge never depends on the follower.
+- `pr-watch.sh --follow <log>` or `--follow <pr-number|url> [owner/repo]`: prints the detached watch's log (one
+  `… N earlier lines not shown; full log: <log>` line and the last 150 when it is longer; `PR_WATCH_FOLLOW_TAIL`
+  sets 150) and each new line (read every `PR_WATCH_FOLLOW_INTERVAL`, default 10 s), blocks until its end line, then exits
+  with the watch's code (0 merged or closed, 3 the author owes the line above). Run it as one background Bash: one
+  notification, no 30-minute cap. A watch gone without an end line exits 1. A Monitor on `tail -n +1 -F <log>` stays
+  the option for every line live.
+- `pr-watch.sh --threads <pr-number|url> [owner/repo]`: every unresolved review thread once, headed by the count,
+  one line each with its id, `path:line`, opener and first line (held threads marked). Exits 1 when the query
+  failed.
 - `pr-watch.sh --audit [owner]`: one line per open pull request you authored (under `owner`, or everywhere) that is a
   draft, has changes requested or unresolved threads, is in conflict or red, or has no live watcher (no running
   `pr-watch.sh <n> <owner/repo>` or `pr-watch.sh <url>`), with every reason; a CLEAN, green PR owing nothing else reads
@@ -380,7 +406,7 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
 - Switch off any piece you do not want on the install sheet; a piece that needs it goes off with it.
 - Run your own script before or after any hook or tool: put an executable file named `<name>.pre` or `<name>.post` in
   `~/.config/prosper-agentkit/hooks/`. `<name>` is the piece id for a hook or the status line (`killguard-hook`,
-  `removeguard-hook`, `prodguard-hook`, `compactguard-hook`, `worker-rules-hook`, `prs-hook`, `dch-bridge`) and the command name for a tool (`safekill`,
+  `removeguard-hook`, `cdguard-hook`, `prodguard-hook`, `compactguard-hook`, `worker-rules-hook`, `prs-hook`, `dch-bridge`) and the command name for a tool (`safekill`,
   `saferm`, `gcloud`, `aws`, `kubectl`, `terraform`, `tofu`, `todo.py`, `memory.py`, `pr-watch.sh`, `gh-run-watch.sh`, `k8s-deploy-watch.sh`, `slack-say.py`, `ctxprobe.sh`, `usage-audit.py`, `spend-report.py`, `autologin`,
   `autologin-launchagent`). A `.pre`
   that exits non-zero stops the run (exit 2 blocks the tool call for a hook); a `.post` sees
