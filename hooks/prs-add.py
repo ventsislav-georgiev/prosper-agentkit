@@ -32,8 +32,13 @@ script) is resolved by its head branch instead. What is understood, and nothing 
 Else the branch checked out in that directory is used, and the repo is the one gh infers there. A detached child of
 this script (`--resolve`) asks `gh pr view <head> --json url,state` (`gh pr list --head <head>` for an all-digit head,
 which `pr view` would read as a PR number) and adds the URL if the PR is open, so the hook never waits on the network.
-PRS_HOOK_NODE names the command that runs prs.mjs (default: node), PRS_HOOK_GH the gh (default: gh on PATH, then
-/opt/homebrew/bin, /usr/local/bin); the rows are tests/prs-hook.test.sh.
+#2528 step 3: a command that changes a pull request, `git push` (after any -C X / -c X; not with --dry-run or -n) or
+`gh pr create|merge|ready` (not with --help or -h), found by the same command-word rule as gh pr create above, asks the
+shared PR poller for a pass now: the hook stamps <kit state>/hud/prs-poller.trigger itself (dch-bridge/lib/trigger.mjs
+requestPass; the folder rule is lib/config-dir.mjs kitStateDir) and, inside dch (DCH_SESSION set), starts
+`dch-bridge/poller.mjs ensure <session id>` detached, which starts a poller when none runs. No network, no gh, no wait.
+PRS_HOOK_NODE names the command that runs prs.mjs and poller.mjs (default: node), PRS_HOOK_GH the gh (default: gh on
+PATH, then /opt/homebrew/bin, /usr/local/bin); the rows are tests/prs-hook.test.sh.
 """
 import json, os, re, shlex, shutil, subprocess, sys
 from urllib.parse import urlsplit
@@ -60,6 +65,7 @@ def op(t, chars=OPS):
     """True for an operator run: unquoted operator characters only. An empty word ("" or '') is a word, never an op."""
     return t != "" and set(t) <= chars
 PRS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "dch-bridge", "prs.mjs")
+POLLER = os.path.join(os.path.dirname(PRS), "poller.mjs")
 
 
 def pr_url(tok):
@@ -173,6 +179,60 @@ def runs_create(command):
         else:
             start = False
     return False
+
+
+def runs_event(command):
+    """True when `git push` (not a dry run) or `gh pr create|merge|ready` (not --help) is the first word of a command,
+    by runs_create's rule. Its words run to the next newline, `;`, `&&`, `||`, `|`, `&`, `(` or `)`."""
+    try:
+        toks = words(command)
+    except ValueError:
+        return False
+    start = True
+    for i, t in enumerate(toks):
+        if op(t):
+            start = op(t, SEP)
+            continue
+        if start and (ASSIGN.match(t) or t in RESERVED):
+            continue
+        if start:
+            args = []
+            for a in toks[i + 1:]:
+                if op(a, SEP):
+                    break
+                args.append(a)
+            name = os.path.basename(t)
+            if name == "gh" and args[:1] == ["pr"] and args[1:2] in (["create"], ["merge"], ["ready"]):
+                if not {"--help", "-h"} & set(args):
+                    return True
+            elif name == "git":
+                k = 0
+                while args[k:k + 1] in (["-C"], ["-c"]):
+                    k += 2
+                if args[k:k + 1] == ["push"] and not {"--dry-run", "-n", "--help", "-h"} & set(args[k + 1:]):
+                    return True
+        start = False
+    return False
+
+
+def state_dir():
+    """The kit's state folder, lib/config-dir.mjs kitStateDir's rule: KIT_STATE_DIR, else the XDG data dir."""
+    if os.environ.get("KIT_STATE_DIR"):
+        return os.environ["KIT_STATE_DIR"]
+    return os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share"),
+                        "prosper-agentkit")
+
+
+def poke(sid):
+    """lib/trigger.mjs requestPass, then (inside dch) a detached `poller.mjs ensure <sid>`. Never waits."""
+    hud = os.path.join(state_dir(), "hud")
+    os.makedirs(hud, exist_ok=True)
+    f = os.path.join(hud, "prs-poller.trigger")
+    os.close(os.open(f, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600))
+    os.utime(f, None)
+    if os.environ.get("DCH_SESSION"):
+        subprocess.Popen([os.environ.get("PRS_HOOK_NODE") or "node", POLLER, "ensure", sid], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
 
 
 def target(command, cwd):
@@ -317,6 +377,11 @@ def main():
         for u in found:
             add(sid, u)
         command = str((event.get("tool_input") or {}).get("command", ""))
+        try:
+            if runs_event(command):
+                poke(sid)
+        except Exception:
+            pass
         if found or not runs_create(command):
             return
         t = target(command, event.get("cwd"))

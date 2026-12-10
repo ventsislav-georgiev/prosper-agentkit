@@ -11,11 +11,12 @@
 // State never leaves <kit state>/hud/prs-<sid>.json, so it is per session by
 // construction — no shared-file race like the OMC stdin cache has.
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getClaudeConfigDir, kitStateDir } from './lib/config-dir.mjs';
+import { requestPass } from './lib/trigger.mjs';
 
 const REFRESH_MS = 60_000;
 
@@ -60,17 +61,24 @@ function importLegacy(sid) {
   } catch { return none; }
 }
 
+// tmp + rename: the poller writes while renders read, and a reader must never see half a file.
 function save(sid, state) {
   if (!validSid(sid)) return;
+  let tmp;
   try {
     mkdirSync(dirname(statePath(sid)), { recursive: true });
-    writeFileSync(statePath(sid), JSON.stringify(state));
-  } catch { /* best effort */ }
+    tmp = `${statePath(sid)}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(state));
+    renameSync(tmp, statePath(sid));
+  } catch {
+    try { if (tmp) unlinkSync(tmp); } catch { /* nothing to clean */ }
+  }
 }
+export { save as store };
 
 /* ---------- refresh ---------- */
-// Kicks off a detached `refresh` when the state is older than REFRESH_MS. The status line must never wait on the
-// network, so the numbers are up to REFRESH_MS stale — which is fine, a merge is not a per-keystroke event.
+// For a session outside dch only (no DCH_SESSION: the poller cannot see it, poller.mjs): kicks off a detached
+// `refresh` when the state is older than REFRESH_MS. The status line must never wait on the network.
 export function refreshIfStale(sid, state) {
   if (!validSid(sid) || (!Object.keys(state.open ?? {}).length && !state.merged)) return;
   try {
@@ -135,12 +143,6 @@ function statusFrom(p) {
   return o;
 }
 
-const QUERY = 'query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){'
-  + 'state title isDraft mergeable reviewDecision autoMergeRequest{enabledAt} '
-  + 'commits(last:1){nodes{commit{statusCheckRollup{state}}}} comments{totalCount} latestOpinionatedReviews(first:100){nodes{state author{login}}} '
-  + 'reviewThreads(first:100){totalCount nodes{isResolved comments{totalCount}}}}}}';
-const GONE = /Could not resolve to a (Repository|PullRequest)/;
-
 // Open PRs and the merged count for the status line's dch meta push, open in
 // insertion order, capped at 50 with titles trimmed so the payload stays small. Old state
 // files carry `open: []`, which means none. Consumers render these as links, so
@@ -197,18 +199,137 @@ export function add(sid, urls, found = false) {
     // Already tracked, or already counted as merged (or a found one already seen closed) — re-adding would double it.
     // A host gh has no login for is refused (#2454).
     if (pr && ghCan(pr.host, hosts) && !state.open[url] && !(state.mergedUrls ?? []).includes(url)) {
-      state.open[url] = found ? { repo: pr.repo, num: pr.num, found: true } : { repo: pr.repo, num: pr.num };
+      // changedAt: a new PR is a change, so the poller reads fast for a few minutes (poller.mjs nextInterval)
+      state.open[url] = found ? { repo: pr.repo, num: pr.num, found: true, changedAt: Date.now() } : { repo: pr.repo, num: pr.num, changedAt: Date.now() };
     }
   }
   state.checkedAt = 0; // force the next status line run to fetch titles
   save(sid, state);
+  requestPass(); // the running poller reads the new PRs now instead of at its next interval
 }
 
-// `deadline` (epoch ms, the Refresh button's pass): no gh call starts after it and none outlives it; a PR left
-// unread counts as a failed read. `force`: a pass with nothing to read and no failure is still a status read, so the
-// button's `checked` moves for a session with no open PR.
-export function refresh(sid, { deadline = Infinity, force = false } = {}) {
-  const state = load(sid);
+// The PullRequest fields every pass reads (statusFrom maps them).
+const FIELDS = 'state title isDraft mergeable reviewDecision autoMergeRequest{enabledAt} '
+  + 'commits(last:1){nodes{commit{statusCheckRollup{state}}}} comments{totalCount} latestOpinionatedReviews(first:100){nodes{state author{login}}} '
+  + 'reviewThreads(first:100){totalCount nodes{isResolved comments{totalCount}}}';
+const GONE = /Could not resolve to a (Repository|PullRequest)/;
+export const CHUNK = 50; // PRs per GraphQL request: 50 x (100 reviews + 100 threads) stays well inside GitHub's node limit
+
+/* ---------- batched read ----------
+ * One `gh api graphql` per host per pass (per CHUNK PRs past 50): every PR is an aliased
+ * `pN:repository(owner:"o",name:"r"){pullRequest(number:n){FIELDS}}`. Owner and name pass PR_URL's
+ * [A-Za-z0-9_.-]+, so JSON.stringify is a valid GraphQL string literal and nothing can break out of it. `-i` adds the
+ * HTTP status line and headers before the body (a real sample: `HTTP/2.0 200 OK`, `Retry-After`/`X-Ratelimit-*` headers,
+ * a blank line, the JSON), so a rate limit's Retry-After is readable. */
+export function buildQueries(refs, chunk = CHUNK) {
+  const byHost = new Map();
+  for (const r of refs) {
+    const h = r.host.toLowerCase();
+    if (!byHost.has(h)) byHost.set(h, []);
+    byHost.get(h).push(r);
+  }
+  const out = [];
+  for (const [host, list] of byHost) {
+    for (let i = 0; i < list.length; i += chunk) {
+      const part = list.slice(i, i + chunk), aliases = {};
+      const body = part.map((r, j) => {
+        const [owner, name] = r.repo.split('/');
+        aliases[`p${j}`] = r.url;
+        return `p${j}:repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(name)}){pullRequest(number:${r.num}){${FIELDS}}}`;
+      });
+      out.push({ host, aliases, query: `query{${body.join(' ')}}` });
+    }
+  }
+  return out;
+}
+
+// `gh api -i` output to { status, headers (lower-cased names), body (parsed JSON or null) }.
+export function parseIncluded(text) {
+  const s = String(text ?? '');
+  const m = /^HTTP\/[0-9.]+ ([0-9]{3})[^\n]*\n([\s\S]*?)\r?\n\r?\n/.exec(s);
+  const headers = {};
+  let status = null, rest = s;
+  if (m) {
+    status = Number(m[1]);
+    for (const l of m[2].split(/\r?\n/)) {
+      const i = l.indexOf(':');
+      if (i > 0) headers[l.slice(0, i).trim().toLowerCase()] = l.slice(i + 1).trim();
+    }
+    rest = s.slice(m[0].length);
+  }
+  let body = null;
+  try { body = JSON.parse(rest); } catch { /* no JSON: network, timeout, HTML error page */ }
+  return { status, headers, body };
+}
+
+// A rate limit in one response: HTTP 429, a 403 that says so (GitHub's secondary limits) or carries Retry-After, or a
+// GraphQL RATE_LIMITED error. retryAfterMs from Retry-After (seconds), else the X-Ratelimit-Reset epoch when
+// X-Ratelimit-Remaining is 0; 0 when neither says.
+export function rateLimitOf({ status, headers = {}, body }, stderr = '', now = Date.now()) {
+  const errs = Array.isArray(body?.errors) ? body.errors : [];
+  const limited = status === 429
+    || (status === 403 && (/rate limit/i.test(`${body?.message ?? ''} ${stderr}`) || headers['retry-after'] !== undefined))
+    || errs.some((e) => e?.type === 'RATE_LIMITED')
+    || (status === null && /rate limit/i.test(stderr));
+  if (!limited) return null;
+  const ra = Number(headers['retry-after']);
+  if (Number.isFinite(ra) && ra >= 0) return { retryAfterMs: ra * 1000 };
+  const reset = Number(headers['x-ratelimit-reset']);
+  if (headers['x-ratelimit-remaining'] === '0' && Number.isFinite(reset)) return { retryAfterMs: Math.max(0, reset * 1000 - now) };
+  return { retryAfterMs: 0 };
+}
+
+// One batch's response to url -> { info } (an open/merged/closed PR node), 'gone' (GitHub says the repo or PR does not
+// exist: dropped) or 'failed' (kept, retried next pass). Each alias stands alone: one PR's error never blanks another.
+export function parseBatch(body, aliases) {
+  const res = new Map();
+  const errs = Array.isArray(body?.errors) ? body.errors : [];
+  for (const [alias, url] of Object.entries(aliases)) {
+    const mine = errs.filter((e) => Array.isArray(e?.path) && e.path[0] === alias);
+    const node = body?.data?.[alias];
+    if (mine.some((e) => GONE.test(String(e?.message)))) res.set(url, 'gone');
+    else if (node?.pullRequest && typeof node.pullRequest === 'object') res.set(url, { info: node.pullRequest });
+    else if (node && node.pullRequest === null && !mine.length) res.set(url, 'gone'); // null pullRequest, no error: no such PR
+    else res.set(url, 'failed');
+  }
+  return res;
+}
+
+// Reads every ref ({url, host, repo, num}), one gh call per buildQueries batch. `deadline` (epoch ms): no call starts
+// with under a second left and none outlives it. A rate limit stops the pass: the rest count as failed.
+// Returns { results: Map url -> {info}|'gone'|'failed', rateLimit: null | { retryAfterMs } }.
+export function fetchStatuses(refs, { deadline = Infinity } = {}) {
+  const results = new Map();
+  let rateLimit = null;
+  for (const b of buildQueries(refs)) {
+    const left = deadline - Date.now();
+    if (rateLimit || left < 1000) { for (const u of Object.values(b.aliases)) results.set(u, 'failed'); continue; }
+    let out = '', err = '';
+    try {
+      // argv only: the host passed PR_URL (starts alphanumeric, so never a flag), the query is one -f value
+      out = execFileSync('gh', ['api', 'graphql', '-i', '--hostname', b.host, '-f', `query=${b.query}`], {
+        encoding: 'utf8', timeout: Math.min(30_000, left), stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 << 20,
+      });
+    } catch (e) {
+      // gh exits 1 on a partial errors[] (and on HTTP errors) and still prints the response on stdout
+      out = String(e?.stdout ?? ''); err = String(e?.stderr ?? '');
+    }
+    const r = parseIncluded(out);
+    rateLimit = rateLimitOf(r, err);
+    if (rateLimit) { for (const u of Object.values(b.aliases)) results.set(u, 'failed'); continue; }
+    for (const [u, v] of parseBatch(r.body, b.aliases)) results.set(u, v);
+  }
+  return { results, rateLimit };
+}
+
+// The fields a pass replaces; `changedAt` (epoch ms) moves when any of them or the title changes, and feeds the
+// poller's interval (poller.mjs nextInterval).
+const STATUS_KEYS = ['ci', 'review', ...COUNTS, 'approvers', 'draft', 'mergeable', 'autoMerge'];
+const fingerprint = (pr) => JSON.stringify([pr?.title ?? null, statusOf(pr)]);
+
+// Applies fetchStatuses results to one session's state, in place. A URL with no result (added after the read began)
+// counts as unread. Returns { reads, failed }.
+export function applyStatuses(state, results, now = Date.now()) {
   state.open ??= {};
   state.mergedUrls ??= [];
   let reads = 0, failed = false;
@@ -218,30 +339,10 @@ export function refresh(sid, { deadline = Infinity, force = false } = {}) {
     if (!ref) { delete state.open[url]; continue; } // a state file edited by hand: never handed to gh
     // #2454: a host gh has no login for never answers, and its error is no GONE, so it would be retried every pass
     if (!ghCan(ref.host, hosts)) { delete state.open[url]; continue; }
-    const left = deadline - Date.now();
-    if (left < 1000) { failed = true; continue; } // under a second left: no call that would be cut off
-    let info;
-    try {
-      // argv only: host, owner, name and number are separate args; parseUrl guarantees none starts with "-".
-      // owner and name go as -f (raw strings): -F would turn an all-digit owner or a repo named "true" into a non-String
-      const [owner, name] = ref.repo.split('/');
-      const out = JSON.parse(execFileSync('gh', ['api', 'graphql', '--hostname', ref.host, '-f', `query=${QUERY}`,
-        '-f', `owner=${owner}`, '-f', `name=${name}`, '-F', `number=${ref.num}`], {
-        encoding: 'utf8', timeout: Math.min(15_000, left), stdio: ['ignore', 'pipe', 'pipe'],
-      }));
-      if (out.errors?.some((x) => GONE.test(String(x?.message)))) { delete state.open[url]; continue; }
-      info = out.data?.repository?.pullRequest;
-      if (info === null) { delete state.open[url]; continue; } // null pullRequest: no such PR
-      if (!info) { failed = true; continue; }
-    } catch (e) {
-      // GitHub says the repo or PR does not exist: a bogus ref (a test fixture
-      // like o/r#12), never coming back, so drop it. Anything else is network
-      // down or a timeout: keep it listed, retry next cycle.
-      if (GONE.test(`${e.stderr ?? ''}${e.stdout ?? ''}`)) { delete state.open[url]; continue; }
-      // gh exits 1 on a partial errors[] too: use the PR it still printed, so a merge is counted
-      try { info = JSON.parse(e.stdout).data?.repository?.pullRequest; } catch { /* no JSON: network or timeout */ }
-      if (!info) { failed = true; continue; }
-    }
+    const r = results.get(url);
+    if (r === 'gone') { delete state.open[url]; continue; }
+    if (!r || r === 'failed') { failed = true; continue; }
+    const info = r.info;
     reads++;
     if (pr?.found === true && (info.state === 'MERGED' || info.state === 'CLOSED')) {
       state.mergedUrls.push(url); // never counted (see add), and never added again by the next scan
@@ -253,15 +354,39 @@ export function refresh(sid, { deadline = Infinity, force = false } = {}) {
     } else if (info.state === 'CLOSED') {
       delete state.open[url]; // closed unmerged is not an achievement, just drop it
     } else {
+      const was = fingerprint(pr);
       delete pr.found; // gh says open: listed from now on
       pr.title = clean(info.title);
-      for (const k of ['ci', 'review', ...COUNTS, 'approvers', 'draft', 'mergeable', 'autoMerge']) delete pr[k];
+      for (const k of STATUS_KEYS) delete pr[k];
       Object.assign(pr, statusFrom(info));
+      if (fingerprint(pr) !== was) pr.changedAt = now;
     }
   }
-  state.checkedAt = Date.now(); // the attempt, success or not: it only paces the next try
+  return { reads, failed };
+}
+
+// The open, readable refs of one state ({url, host, repo, num}), insertion order.
+export function refsOf(state, hosts = ghHosts()) {
+  const out = [];
+  for (const url of Object.keys(state.open ?? {})) {
+    const p = parseUrl(url);
+    if (p && ghCan(p.host, hosts)) out.push({ url, ...p });
+  }
+  return out;
+}
+
+// `deadline` (epoch ms, the Refresh button's pass): no gh call starts after it and none outlives it; a PR left
+// unread counts as a failed read. `force`: a pass with nothing to read and no failure is still a status read, so the
+// button's `checked` moves for a session with no open PR. One session only; the poller (poller.mjs) reads every live
+// session's PRs in one pass.
+export function refresh(sid, { deadline = Infinity, force = false } = {}) {
+  const state = load(sid);
+  const { results } = fetchStatuses(refsOf(state), { deadline });
+  const now = Date.now();
+  const { reads, failed } = applyStatuses(state, results, now);
+  state.checkedAt = now; // the attempt, success or not: it only paces the next try
   // statusAt is the last pass in which gh answered for every PR; a failed or empty pass leaves it alone, so it never overstates freshness
-  if ((reads || force) && !failed) state.statusAt = Date.now();
+  if ((reads || force) && !failed) state.statusAt = now;
   save(sid, state);
 }
 

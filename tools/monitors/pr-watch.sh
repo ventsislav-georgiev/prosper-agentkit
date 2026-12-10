@@ -253,6 +253,11 @@ AI_BOUNCE_MARKER=${AI_BOUNCE_MARKER:-${KIT_AI_BOUNCE_MARKER:-ai-review:too-large
 STATUS_URL=${ACTIONS_STATUS_URL:-${KIT_ACTIONS_STATUS_URL:-}}
 
 log() { echo "$(date -u +%H:%M:%SZ) PR $PR $*"; }
+# #2528 step 3: a state line asks the dch-bridge's shared PR poller for a pass now. The path is
+# kit/dch-bridge/lib/trigger.mjs triggerPath(): <kit state>/hud/prs-poller.trigger, the kit state folder by
+# lib/config-dir.mjs kitStateDir's rule (KIT_STATE_DIR, else $XDG_DATA_HOME or ~/.local/share, then prosper-agentkit);
+# a newer mtime is the request. No hud folder (no dch-bridge here): touch fails, silently.
+poke_prs_poller() { touch "${KIT_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/prosper-agentkit}/hud/prs-poller.trigger" 2>/dev/null || true; }
 
 # Watches have died with 128+16 while their processes were still alive, which reads as "nobody looked" and is the one
 # failure this script exists to avoid.
@@ -777,6 +782,7 @@ while true; do
     recovered=""
   elif [[ "$sig" != "$prev" ]]; then
     log "$line"
+    poke_prs_poller
     prev="$sig"
     prev_comment="${newest_comment:-0}"
     stuck=0

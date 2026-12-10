@@ -1,0 +1,260 @@
+#!/usr/bin/env node
+// The one PR poller for the whole machine (prosper #2528 steps 1 to 5). `node poller.mjs run` is the process;
+// the status line starts it (ensurePoller) and never waits on it.
+//
+// - Single: <kit state>/hud/prs-poller.pid (lib/trigger.mjs) is created exclusively and holds the poller's pid; the
+//   poller refreshes its mtime every few seconds. A lock whose pid is gone or whose mtime is over LOCK_STALE_MS old is
+//   taken over. Every tick the poller re-reads the lock and exits once it no longer names it, so two that raced a
+//   takeover shrink back to one.
+// - Watch set: the live sessions from one long-lived `dch --ls-json --follow` child (dch README: the full array once,
+//   then again on one line on every change). A row's `claude_session_id` is the sid of prs-<sid>.json, `name` its
+//   DCH_SESSION; a row with no claude_session_id (no single Claude there) is skipped. Only those sids are read: a
+//   prs file of an ended session, or of the sid a live session had before /clear, is never polled. The poller acts
+//   only when that sid set changes (rows change on every activity tick), and a change wakes it for a pass at once.
+//   No dch on PATH: an empty set, so it idles and exits.
+// - One pass: every live session's open PRs, deduped by URL, read in one batched GraphQL call per host (prs.mjs
+//   fetchStatuses, CHUNK PRs per call), then written back to each session's own prs-<sid>.json and pushed to that
+//   session's dch meta (lib/meta.mjs), so a PR two sessions track is fetched once and lands in both.
+// - Interval: nextInterval below, a pure function of the PR states, the last event and any rate limit.
+// - Exit: after IDLE_EXIT_MS with no live session tracking an open PR. The next status-line render of a session
+//   with open PRs starts it again.
+//
+// Seam for event triggers (a hook that sees a push, a /notifications check): call requestPass() (exported here and
+// from lib/trigger.mjs), which stamps <kit state>/hud/prs-poller.trigger. A sleeping poller checks that stamp every
+// TICK_MS and runs its next pass at once when it is newer than the last pass's start; the stamp also counts as a
+// recent event, so the interval stays fast for RECENT_MS. Pair it with ensurePoller() when the caller may run with no
+// poller up. A rate-limit backoff is never cut short by a trigger. The callers (step 3): prs.mjs add; the PostToolUse
+// Bash hook (hooks/prs-add.py) on a `git push` or `gh pr create|merge|ready` in any session, which stamps the file
+// itself and runs `poller.mjs ensure <sid>` detached; and pr-watch.sh, which touches the file on every state line.
+// - Change check (step 5): while it sleeps, the poller asks GET /notifications with If-None-Match/If-Modified-Since
+//   (lib/notify.mjs) at most once per X-Poll-Interval; a 304 is free, and news about a tracked PR runs a pass at once.
+//   A token without the scope, or a failing gh, turns the check off until the poller exits.
+// - Signals: SIGTERM, SIGINT and SIGHUP stop the dch watch child and release the lock before exiting.
+import { spawn } from 'node:child_process';
+import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, utimesSync, writeSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { pushMeta } from './lib/meta.mjs';
+import { checkNotify, initialNotify } from './lib/notify.mjs';
+import { hudDir, lastRequest, lockPath, requestPass } from './lib/trigger.mjs';
+import { applyStatuses, fetchStatuses, load, refsOf, store } from './prs.mjs';
+
+export { requestPass };
+
+export const FAST_MS = 15_000;          // CI pending, or a PR or event in the last RECENT_MS
+export const SLOW_MS = 150_000;         // everything settled
+export const RECENT_MS = 5 * 60_000;
+export const BACKOFF_BASE_MS = 60_000;  // first rate-limited pass; doubles per consecutive one
+export const BACKOFF_MAX_MS = 15 * 60_000;
+export const RETRY_AFTER_MAX_MS = 60 * 60_000; // a Retry-After or reset past an hour is capped there
+export const IDLE_EXIT_MS = 10 * 60_000;
+export const LOCK_STALE_MS = 60_000;
+export const TICK_MS = 1_000;
+export const COOLDOWN_MS = 30_000; // a poller that found no dch leaves its lock this long, so renders do not respawn it each time
+const PASS_BUDGET_MS = 40_000; // gh calls of one pass; well inside LOCK_STALE_MS, since they block the lock's refresh
+
+const SID = /^[0-9A-Za-z-]{1,64}$/;
+
+/* ---------- interval ---------- */
+// ms until the next pass. `prs`: the open PR records after the last pass (ci, changedAt); `lastEventAt`: the last
+// requestPass() stamp; `rateLimit`: null, or { streak (consecutive rate-limited passes, from 1), retryAfterMs }.
+export function nextInterval({ prs = [], lastEventAt = 0, now = Date.now(), rateLimit = null } = {}) {
+  if (rateLimit) {
+    const streak = Math.max(1, Number(rateLimit.streak) || 1);
+    const backoff = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** (streak - 1));
+    const after = Math.min(RETRY_AFTER_MAX_MS, Math.max(0, Number(rateLimit.retryAfterMs) || 0));
+    return Math.max(backoff, after);
+  }
+  // a stamp from the future (clock change) counts as recent for at most a minute
+  const recent = (t) => Number.isFinite(t) && t > 0 && now - t < RECENT_MS && t - now < 60_000;
+  if (recent(lastEventAt)) return FAST_MS;
+  if (prs.some((p) => p?.ci === 'pending' || recent(p?.changedAt))) return FAST_MS;
+  return SLOW_MS;
+}
+
+/* ---------- live sessions ---------- */
+// One `dch --ls-json` array (one line) to Map claude_session_id -> dch session name; null when the line is no array.
+export function liveFromLine(line) {
+  let rows;
+  try { rows = JSON.parse(line); } catch { return null; }
+  if (!Array.isArray(rows)) return null;
+  const m = new Map();
+  for (const r of rows) {
+    const sid = r?.claude_session_id, name = r?.name;
+    if (typeof sid === 'string' && SID.test(sid) && typeof name === 'string' && name) m.set(sid, name);
+  }
+  return m;
+}
+const sameLive = (a, b) => a.size === b.size && [...a].every(([k, v]) => b.get(k) === v);
+
+// Follows `dch --ls-json --follow`; calls onChange(map) on the first array and whenever the sid -> name map changes.
+// A child that exits is restarted after RESTART_MS; one that cannot start (no dch) is not, and the set stays empty.
+const RESTART_MS = 10_000;
+export function watchLive(onChange, { cmd = 'dch', args = ['--ls-json', '--follow'], onDead = () => {} } = {}) {
+  let child = null, cur = null, stopped = false, timer = null;
+  const start = () => {
+    if (stopped) return;
+    let missing = false;
+    try {
+      child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch { return; }
+    child.on('error', (e) => { missing = e?.code === 'ENOENT'; });
+    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (line) => {
+      const m = liveFromLine(line);
+      if (!m || (cur && sameLive(cur, m))) return;
+      cur = m;
+      onChange(new Map(m));
+    });
+    child.on('close', () => {
+      child = null;
+      // never answered (no dch, or one without --ls-json --follow): nothing can ever be live, so no restart
+      if (cur === null || missing) { if (!stopped) onDead(); return; }
+      if (!stopped) { timer = setTimeout(start, RESTART_MS); timer.unref?.(); }
+    });
+  };
+  start();
+  return { stop() { stopped = true; clearTimeout(timer); try { child?.kill(); } catch { /* gone */ } } };
+}
+
+/* ---------- lock ---------- */
+const readPid = () => { try { return Number.parseInt(readFileSync(lockPath(), 'utf8'), 10) || 0; } catch { return 0; } };
+// The pid of a running poller holding a fresh lock, else 0.
+export function lockHolder(now = Date.now()) {
+  let pid = 0;
+  try {
+    const age = now - statSync(lockPath()).mtimeMs;
+    pid = readPid();
+    if (pid <= 0 || age > LOCK_STALE_MS) return 0;
+    process.kill(pid, 0);
+    return pid;
+  } catch (e) {
+    return e?.code === 'EPERM' ? pid : 0; // EPERM: alive, another user's
+  }
+}
+function acquire() {
+  try { mkdirSync(hudDir(), { recursive: true }); } catch { return false; }
+  for (let i = 0; i < 2; i++) {
+    try {
+      const fd = openSync(lockPath(), 'wx', 0o600);
+      writeSync(fd, `${process.pid}\n`);
+      closeSync(fd);
+      return true;
+    } catch (e) {
+      if (e?.code !== 'EEXIST' || lockHolder()) return false;
+      try { unlinkSync(lockPath()); } catch { /* another poller took it over first */ }
+    }
+  }
+  return false;
+}
+const owns = () => readPid() === process.pid;
+function touchLock() { try { const t = new Date(); utimesSync(lockPath(), t, t); } catch { /* owns() catches a lost lock */ } }
+function release() { try { if (owns()) unlinkSync(lockPath()); } catch { /* gone */ } }
+
+// Called by the status line on every render: starts the poller when the session has open PRs and no poller holds a
+// fresh lock. Two stats and a kill(0); never waits. Never throws.
+export function ensurePoller(state) {
+  try {
+    if (!state?.open || Array.isArray(state.open) || !Object.keys(state.open).length) return;
+    if (lockHolder()) return;
+    try { if (Date.now() - statSync(lockPath()).mtimeMs < COOLDOWN_MS) return; } catch { /* no lock */ }
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'run'], { detached: true, stdio: 'ignore' });
+    child.on('error', () => {});
+    child.unref();
+  } catch { /* best effort: the next render tries again */ }
+}
+
+/* ---------- one pass ---------- */
+// Reads the open PRs of every live session once and writes each session's file and meta. `live`: Map sid -> dch name.
+// Returns { tracked (distinct PR URLs read), prs (the open PR records after the pass), rateLimit, urls (those URLs) }.
+export function pass(live, { deadline = Date.now() + PASS_BUDGET_MS, push = pushMeta } = {}) {
+  const refs = new Map(), watched = [];
+  for (const sid of live.keys()) {
+    const state = load(sid);
+    if (!Object.keys(state.open ?? {}).length) continue;
+    watched.push(sid); // a session whose PRs gh cannot read is still written: applyStatuses drops them
+    for (const ref of refsOf(state)) if (!refs.has(ref.url)) refs.set(ref.url, ref);
+  }
+  if (!watched.length) return { tracked: 0, prs: [], rateLimit: null, urls: [] };
+  const { results, rateLimit } = refs.size ? fetchStatuses([...refs.values()], { deadline }) : { results: new Map(), rateLimit: null };
+  const now = Date.now(), prs = [];
+  for (const sid of watched) {
+    const state = load(sid); // re-read: a PR added while gh ran stays (it has no result, so it counts as unread)
+    const { reads, failed } = applyStatuses(state, results, now);
+    state.checkedAt = now;
+    if (reads && !failed) state.statusAt = now;
+    store(sid, state);
+    push(sid, state, live.get(sid));
+    prs.push(...Object.values(state.open ?? {}));
+  }
+  return { tracked: refs.size, prs, rateLimit, urls: [...refs.keys()] };
+}
+
+/* ---------- the process ---------- */
+const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
+
+// The running poller's cleanup (stop the dch watch child, release the lock) for the signal handlers at the end: a
+// poller killed by SIGTERM, SIGINT or SIGHUP never reaches run()'s finally and would orphan its `dch --ls-json --follow`.
+let cleanup = null;
+export function stopNow() { const c = cleanup; cleanup = null; c?.(); }
+
+// Options are for the tests: a stub watch, shorter idle and tick, and the between-pass change check (`notify(st, urls)`
+// -> { st, pass }, lib/notify.mjs checkNotify; null: no check).
+export async function run({ watch = watchLive, idleExitMs = IDLE_EXIT_MS, tickMs = TICK_MS, firstWaitMs = 5_000,
+  notify = checkNotify } = {}) {
+  if (!acquire()) return;
+  let live = new Map(), known = false, wake = false;
+  let dead = false, cooldown = false;
+  let nst = notify ? initialNotify() : { on: false };
+  const w = watch((m) => { live = m; known = true; wake = true; }, { onDead: () => { dead = true; known = true; } });
+  cleanup = () => { w.stop(); if (!cooldown) release(); };
+  try {
+    for (const end = Date.now() + firstWaitMs; !known && Date.now() < end;) await sleep(Math.min(100, tickMs)); // the first array
+    let idleSince = null, streak = 0;
+    for (;;) {
+      if (!owns()) return;
+      // no dch: nothing is live and nothing will be; the lock stays COOLDOWN_MS so renders do not respawn it each time
+      if (dead) { touchLock(); cooldown = true; return; }
+      touchLock();
+      const started = Date.now();
+      wake = false;
+      const r = pass(live);
+      touchLock();
+      if (r.tracked === 0) {
+        idleSince ??= started;
+        if (Date.now() - idleSince >= idleExitMs) return;
+      } else idleSince = null;
+      streak = r.rateLimit ? streak + 1 : 0;
+      const ms = nextInterval({ prs: r.prs, lastEventAt: lastRequest(), now: Date.now(),
+        rateLimit: r.rateLimit ? { streak, retryAfterMs: r.rateLimit.retryAfterMs } : null });
+      for (let t = 1; Date.now() < started + ms; t++) {
+        await sleep(tickMs);
+        if (!owns()) return;
+        if (t % 5 === 0) touchLock();
+        if (dead) break;
+        if (idleSince !== null && Date.now() - idleSince >= idleExitMs) break; // the next pass decides the exit
+        if (!r.rateLimit && (wake || lastRequest() > started)) break;
+        // the cheap change check: never during a rate-limit backoff, never with nothing tracked
+        if (nst.on && !r.rateLimit && r.tracked > 0 && Date.now() >= nst.nextAt) {
+          const c = notify(nst, r.urls);
+          nst = c.st;
+          if (c.pass) break;
+        }
+      }
+    }
+  } finally {
+    w.stop();
+    if (!cooldown) release();
+  }
+}
+
+function isMain() {
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; }
+}
+
+if (isMain() && process.argv[2] === 'run') {
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { stopNow(); process.exit(0); });
+  run().catch(() => { release(); }).finally(() => process.exit(0));
+}
+// `poller.mjs ensure <sid>`: the PostToolUse hook's (hooks/prs-add.py) detached call after a push, a gh pr
+// create, merge or ready: ensurePoller for that session, so one with open PRs has a poller to wake.
+if (isMain() && process.argv[2] === 'ensure') ensurePoller(load(process.argv[3])); // load: an invalid sid is an empty state

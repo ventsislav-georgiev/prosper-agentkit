@@ -213,15 +213,39 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   counted as Prosper's Questions (open: not done or dropped) and Schedules (pending as drawn) tabs, read by a detached
   refresher into `hud/xray-<session>.json` when that is older than 30 s, so the line never waits on dch. Without
   `DCH_SESSION`, or when dch is missing or fails, those two are left out. Each run pushes the session's pull requests to dch (`dch --meta <DCH_SESSION> '{"prs":{"open_total":N,"checked":S,"open":[…],"merged":N}}'`,
-  at most 50 open ones, each `{url,repo,num,title}` plus, when known, `ci` (`pass`/`fail`/`pending`), `review` (`approved`/`changes_requested`/`required`), `threads` (unresolved review threads), `threads_total` (resolved and unresolved), `approvals` (latest reviews that approve), `approvers` (their GitHub logins, at most 20; left out when none is known), `comments` (conversation plus review comments; left out when the PR has more than 100 review threads), `draft`, `mergeable` (`conflict`) and `autoMerge`), at once when they change and again every 30 s, so a push dch missed or cleared is repaired. `checked` is the epoch seconds of the last time `gh` answered for every listed pull request (left out until the first such read); it moves about once a minute while the session is active, so it does not make each run push.
-  When the pull request state is older than a minute, it asks `gh` (one GraphQL call each) for each one's state and those fields in the background. It never
-  waits on dch or `gh`. Without `DCH_SESSION` it pushes nothing. Its files (pull request state, the last push, the X-ray counts) live in
+  at most 50 open ones, each `{url,repo,num,title}` plus, when known, `ci` (`pass`/`fail`/`pending`), `review` (`approved`/`changes_requested`/`required`), `threads` (unresolved review threads), `threads_total` (resolved and unresolved), `approvals` (latest reviews that approve), `approvers` (their GitHub logins, at most 20; left out when none is known), `comments` (conversation plus review comments; left out when the PR has more than 100 review threads), `draft`, `mergeable` (`conflict`) and `autoMerge`), at once when they change and again every 30 s, so a push dch missed or cleared is repaired. `checked` is the epoch seconds of the last time `gh` answered for every listed pull request (left out until the first such read); it moves with each poller pass that reads every listed pull request, so it does not make each run push.
+  The status line never asks `gh` itself. Inside dch, a render of a session with open pull requests only makes sure the
+  one PR poller for the machine runs (`dch-bridge/poller.mjs`, started detached; `hud/prs-poller.pid` keeps it single and
+  is taken over when its process is gone or it has not been refreshed for a minute). "The machine" is one kit state
+  folder: the lock, the trigger and the lists live under `KIT_STATE_DIR`, which the kit runner sets for every hook,
+  render and `$KIT_BIN` tool. A script run straight from the kit's `live/` folder falls back to the XDG data folder
+  and gets a poller of its own there, so run the tools through `$KIT_BIN`. The poller follows
+  `dch --ls-json --follow` and reads only the live sessions' lists (a row's `claude_session_id` is the session, `name`
+  its `DCH_SESSION`), so an ended session's list, or the one a session had before `/clear`, is not polled. Each pass
+  reads every open pull request of every live session once, deduped by URL, in one batched GraphQL call per host (50
+  pull requests per call at most; an error on one pull request leaves the others' answers in place), writes each
+  session's own list back and pushes it to that session's dch meta. It reads again after about 15 s while any check run
+  is pending or a pull request changed or was added in the last 5 minutes, else after 2.5 minutes; a rate limit (HTTP
+  429, a secondary-limit 403, a GraphQL `RATE_LIMITED`) waits for `Retry-After` or the reset time, at least 1 minute,
+  doubling per limited pass up to 15 minutes. `prs-add`, `prs-hook` (a push or a `gh pr create`, `merge` or `ready` in
+  any session), every state line of `pr-watch.sh` and any caller of `requestPass()` (each stamps
+  `hud/prs-poller.trigger`) wake it for a pass at once. Between passes it asks `GET /notifications` through `gh`
+  (`If-None-Match` and `If-Modified-Since`, at most once per `X-Poll-Interval`; it never marks anything read): a 304 is
+  free, and a notification about a tracked pull request runs a pass at once. A token without the notifications scope,
+  or a failing `gh`, turns that check off until the poller exits. It exits after 10 minutes with no live session
+  tracking an open pull request, and at once when dch is missing (then renders wait 30 s before starting another);
+  SIGTERM, SIGINT and SIGHUP stop its `dch` child and free the lock first. Without
+  `DCH_SESSION` the session is outside dch: when its state is older than a minute the render starts a detached read
+  of that session alone (one batched call per host). It never waits on dch or `gh`. Without `DCH_SESSION` it pushes
+  nothing. Its files (pull request state, the last push, the X-ray counts, the poller's lock and trigger) live in
   `hud/` in the kit's state folder. It replaces your status line while it is on; Remove puts yours back.
 - `prs-hook`: a `PostToolUse` hook for `Bash` that feeds `dch-bridge`. When a `gh pr create` command
   finishes, each pull request URL (https, any host, then owner, repo, `pull` and the number) it printed is added to the
   session's list; anything else adds nothing. Only a call that runs `gh pr create` as a command counts: output printed by
   a script, heredoc or `rg` that merely mentions it adds nothing. A host missing from gh's `hosts.yml` (when it lists
-  any) is refused, and the background check drops one already listed, since gh can never read it. It never blocks and prints nothing. Needs `dch-bridge`. A session with no kit PR state takes its list once from the pre-kit HUD file (`~/.claude/hud/prs-<session>.json`) and never changes that file.
+  any) is refused, and the background check drops one already listed, since gh can never read it. A `git push` (not
+  `--dry-run`/`-n`) or `gh pr create`, `merge` or `ready` run as a command asks the PR poller for a pass at once and,
+  inside dch, starts one when none runs. It never blocks and prints nothing. Needs `dch-bridge`. A session with no kit PR state takes its list once from the pre-kit HUD file (`~/.claude/hud/prs-<session>.json`) and never changes that file.
   It also fires for the calls a subagent makes, under the main session's id, so a PR a worker opens is caught too.
   When a `gh pr create` call shows no pull request URL (`| tail -2` cut it off, or it went to a file), the hook asks
   `gh pr view` in the background for the open pull request of its head branch (`--head`/`-H`, glued `-HX` included,
@@ -297,7 +321,8 @@ Start them as background commands (Claude Code's `Monitor` tool turns each print
 poll every 5 minutes or less and exit when the subject reaches an end state.
 
 - `pr-watch.sh <pr-number|url> [owner/repo] [local-repo-dir]`: a pull request's state, merge state, review decision,
-  unresolved review threads and failing or pending checks, one line per change. It reruns jobs that failed without a
+  unresolved review threads and failing or pending checks, one line per change; each such line also asks `dch-bridge`'s
+  PR poller for a pass (it touches `hud/prs-poller.trigger` in the kit's state folder, if there). It reruns jobs that failed without a
   failed step (runner or network trouble), holds while the status page in `actions_status_url` reports an Actions
   outage, and with a local repo folder
   pushes an empty commit as the last retrigger (never on an approved pull request: the new head would dismiss the
