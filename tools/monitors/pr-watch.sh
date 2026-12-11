@@ -10,7 +10,7 @@
 #
 # Exits 0 once merged or closed, 3 when the author owes the next action (named on the last line): new review comments,
 # unresolved threads at the start, a draft, a merge conflict, CI red with a failed step or after the reruns are spent,
-# and, when green, a risk:medium PR with no Rollback heading. A green high-risk PR (label risk:high, or a file under a
+# a job GitHub cancelled (no newer run) still cancelled after the reruns, UNSTABLE with nothing pending, and, when green, a risk:medium PR with no Rollback heading. A green high-risk PR (label risk:high, or a file under a
 # migration(s)/, migrate/, prod/ or production/ folder) is never merged or armed: one "ask the operator:" line
 # names the checklist, merging stays off, and the watch goes on until the operator merges or closes it (exit 0).
 #
@@ -291,6 +291,18 @@ failed_urls() {
     jq -r '.[]|select(.bucket=="fail")|.link'
 }
 
+# A cancelled job whose workflow has no newer run on the head was not superseded: GitHub stopped it at its
+# timeout-minutes, or a person did, and nothing else will run it again. Read only when the board has a cancelled check.
+rerunnable_cancels() {
+  local cl
+  cl=$(jq -r '.[]|select(.bucket=="cancel")|.link // empty' <<<"$checks" 2>/dev/null)
+  [[ -n "$cl" ]] || return 0
+  gh api "repos/$REPO/actions/runs?head_sha=$sha&per_page=100" 2>/dev/null |
+    jq -r --arg cl "$cl" '.workflow_runs as $w | $cl | split("\n")[] | . as $u
+      | (capture("/runs/(?<r>[0-9]+)").r | tonumber) as $r | ($w[] | select(.id == $r) | .workflow_id) as $wf
+      | select([$w[] | select(.workflow_id == $wf and .id > $r)] | length == 0) | $u' 2>/dev/null
+}
+
 # A job that failed without a single failed step never ran its own code: the runner could not resolve an action, could
 # not reach the registry, or was evicted.
 infra_failure() {
@@ -313,7 +325,7 @@ rerun_failed() {
     run="${run%%/*}"
     [[ -n "$run" ]] || continue
     gh run rerun "$run" --failed "${R[@]}" >/dev/null 2>&1 && n=$((n + 1))
-  done < <(failed_urls | sed -E 's#/job/[0-9]+##' | sort -u)
+  done < <({ failed_urls; [[ -z "${cancelled_urls:-}" ]] || echo "$cancelled_urls"; } | sed -E 's#/job/[0-9]+##' | sort -u)
   [[ $n -gt 0 ]]
 }
 
@@ -377,6 +389,9 @@ heal() {
     cooldown=$STUCK_POLLS
     return
   fi
+  # A job that runs into its timeout on every rerun is the code's own slowness or hang, not the runner's.
+  [[ -n "${cancelled_urls:-}" ]] &&
+    owe "$reason — still cancelled after $reruns rerun(s) on ${sha:0:10}; look at the job, fix or raise its timeout, and push or rerun by hand: ${cancelled_urls//$'\n'/ }"
   log "$reason — cannot self-heal (no rerunnable jobs, no local repo dir); needs a human"
   # A red board that nothing here can clear is the author's next action; a line nobody reads left one red for 17 hours.
   [[ -n "${ci_bad:-}" ]] && ci_red_exit
@@ -530,6 +545,10 @@ stuck_report() {
   elif [[ "${draft_reviewers:-}" == true\ * ]]; then
     # mergeable_now sets draft_reviewers as a side effect on every poll, so a draft reaches here named.
     log "STUCK ${mins}m: waiting on the AUTHOR — still a draft, nothing to retrigger"
+  elif [[ "$mss" == UNSTABLE ]]; then
+    # pending=0 here: the first branch took a queued job and the CODEOWNERS branch a queued review. Nothing queued, nothing this watch knows how to rerun, and nothing will change by itself: a plain log here ran
+    # for hours with nobody told.
+    owes "STUCK ${mins}m: $line — UNSTABLE with nothing pending and nothing this watch can rerun; look at the non-green checks: $(jq -r '[.[]|select(.bucket != "pass" and .bucket != "skipping")|.link // .name]|join(" ")' <<<"${checks:-[]}" 2>/dev/null)"
   else
     log "STUCK ${mins}m: $line"
   fi
@@ -726,7 +745,7 @@ while true; do
   fi
 
   # An empty check list means "nothing attached" only when gh says so.
-  checks=$(gh pr checks "$PR" "${R[@]}" --json name,bucket,description 2>&1 || true)
+  checks=$(gh pr checks "$PR" "${R[@]}" --json name,bucket,description,link 2>&1 || true)
   no_checks=0
   [[ "$checks" == *"no checks reported"* ]] && no_checks=1
   bad=$(jq -r '[.[]|select(.bucket=="fail")|.name]|join(",")' <<<"$checks" 2>/dev/null)
@@ -740,6 +759,9 @@ while true; do
   reviewers_pending=$(jq -r '[.[]|select(.bucket=="pending")|select(.name|test("Required reviewers"))]|length' <<<"$checks" 2>/dev/null)
   # CI's verdict without the AI review's own checks.
   ci_bad=$(jq -r '[.[]|select(.bucket=="fail")|select(.name|test("^(ai-)?review / ")|not)|.name]|join(",")' <<<"$checks" 2>/dev/null)
+  # While jobs are still queued, a run with a cancelled job cannot be rerun yet.
+  cancelled_urls=""
+  [[ "${pending_jobs:-0}" -eq 0 ]] && cancelled_urls=$(rerunnable_cancels)
 
   # reviewDecision alone is too coarse to be the review signal. PR_WATCH_HELD_THREADS: comma-separated thread ids
   # (PRRT_...) held open by agreement; they do not count as owed by the author.
@@ -875,6 +897,8 @@ while true; do
   elif [[ -n "$ci_bad" ]]; then
     # A failed step is the code's own failure: no rerun fixes it.
     ci_red_exit
+  elif [[ -n "$cancelled_urls" ]]; then
+    heal "cancelled by GitHub with no newer run on the head (a timeout or a manual cancel)"
   elif [[ $stuck -ge $STUCK_POLLS ]]; then
     stuck=0
     author_owes=0
