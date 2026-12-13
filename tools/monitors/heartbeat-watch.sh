@@ -19,13 +19,14 @@
 # last PR_WATCH_FOLLOW_TAIL (150) lines and its exit code, each line prefixed "repo#n: ") or its watch pid is gone with
 # no end line ("repo#n: watch gone, re-arm"). A log that had ended, or whose watch was gone, at arm time is not new,
 # unless that happened after the session's previous log follower finished (the logs it still followed, "# <log>" for
-# the others it knew, and its finish time, are kept in <state>/<session>.exited): that is reported on the first sweep. A watch detached, or claimed by this
-# session's `pr-watch.sh --detach` (after a restart renamed the session, or one with no owner), after arming is picked
-# up on the next sweep; one re-claimed by another session is dropped; <log>.1 is never read. Only the session's oldest
-# live watcher (by pid-file age, a tie in the same second to the lower pid) follows the logs, so a session watching two
-# projects is woken once per end. Each sweep checks it again: a watcher that is no longer the oldest stops following;
-# when the follower exits, the next one takes the logs over on its next sweep, as at arm. A follower that finds a newer
-# record re-takes the logs the same way, but a log it still followed that the record does not name stays news.
+# the ends it reported, and its finish time, are kept in <state>/<session>.exited): that is reported on the first
+# sweep. A watch detached, or claimed by this session's `pr-watch.sh --detach` (after a restart renamed the session, or
+# one with no owner), after arming is picked up on the next sweep; one re-claimed by another session is dropped; <log>.1
+# is never read. Only the session's oldest live watcher (by pid-file age, a tie in the same second to the lower pid)
+# follows the logs, so a session watching two projects is woken once per end. Each sweep checks it again: a watcher that
+# is no longer the oldest stops following; when the follower exits, the next one takes the logs over on its next sweep,
+# as at arm. A follower that finds a newer record re-takes the logs the same way, but a log it still followed that the
+# record does not name stays news.
 #
 # Business hours only: outside HEARTBEAT_WATCH_DAYS (default 1-5, Mon-Fri) and HEARTBEAT_WATCH_HOURS (default 8-19,
 # local, the status line's window) it pauses (no sweep, no exit, the deadline stopped) and sweeps again when the window
@@ -191,9 +192,9 @@ finish() {
   shift
   [[ -n "$nap_pid" ]] && kill "$nap_pid" 2>/dev/null
   if [[ -n "$scanned" ]]; then
-    # The logs it still followed, then "# <log>" for each other log of the session it knew (baseline or reported).
+    # The logs it still followed, then "# <log>" for each end it reported (an arm baseline gets no line).
     for ((i = 0; i < ${#o_path[@]}; i++)); do
-      if [[ -n "${o_on[i]}" ]]; then echo "${o_path[i]}"; elif [[ "${o_who[i]}" == "$owned_by" ]]; then echo "# ${o_path[i]}"; fi
+      if [[ -n "${o_on[i]}" ]]; then echo "${o_path[i]}"; elif [[ -n "${o_rep[i]}" ]]; then echo "# ${o_path[i]}"; fi
     done >"$exitf.$$" &&
       mv -f "$exitf.$$" "$exitf"
   fi
@@ -269,7 +270,7 @@ sweep_audit() {
 prdir="${KIT_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/prosper-agentkit}/pr-watch"
 cap="${PR_WATCH_FOLLOW_TAIL:-150}"
 [[ "$cap" =~ ^[0-9]+$ ]] || cap=150
-drop_logs() { o_path=() o_head=() o_who=() o_off=() o_pid=() o_on=(); }
+drop_logs() { o_path=() o_head=() o_who=() o_off=() o_pid=() o_on=() o_rep=(); }
 drop_logs
 
 # Sets oi to the index of path $1, or -1.
@@ -318,7 +319,7 @@ scan_logs() {
       [[ "$w" == "$owned_by" ]] || continue
       oi=${#o_path[@]}; o_path[oi]=$f
     fi
-    o_head[oi]=$h o_who[oi]=$w o_off[oi]=0 o_pid[oi]=$(watch_pid "$f") o_on[oi]=
+    o_head[oi]=$h o_who[oi]=$w o_off[oi]=0 o_pid[oi]=$(watch_pid "$f") o_on[oi]= o_rep[oi]=
     [[ "$w" == "$owned_by" ]] || continue
     o_on[oi]=1
     if [[ -n "$arm" ]]; then
@@ -362,11 +363,11 @@ check_logs() {
     if [[ -z "$rc" && -n "${o_pid[i]}" ]] && ! watch_alive "${o_pid[i]}"; then
       # The end line is written by the watch's EXIT trap; it may have landed after the read above.
       rc=$(tail -c +$((o_off[i] + 1)) "$f" 2>/dev/null | sed -n 's/.* detached watch ended, exit \([0-9]*\).*/\1/p' | tail -n 1)
-      [[ -n "$rc" ]] || { ended="${ended:+$ended$'\n'}$k: watch gone, re-arm"; o_on[i]=; continue; }
+      [[ -n "$rc" ]] || { ended="${ended:+$ended$'\n'}$k: watch gone, re-arm"; o_on[i]=; o_rep[i]=1; continue; }
     fi
     [[ -n "$rc" ]] || continue
     ended="${ended:+$ended$'\n'}$(log_tail "$f" "$k")"$'\n'"$k: exit $rc"
-    o_on[i]=
+    o_on[i]= o_rep[i]=1
   done
 }
 

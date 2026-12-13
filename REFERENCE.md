@@ -402,7 +402,9 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   and every pod runs one imageID, none pending, on one `pod-template-hash`. A pod's imageID is that of the container
   named like the spec's first container, so an injected sidecar listed first cannot hide old app pods. A Deployment
   scaled to zero settles once observed with no pods left. A pod with no `pod-template-hash` label, such as a debug pod
-  the selector matches, is listed but left out of the settle and arm checks, its imageID too. Exit 0 needs a rollout
+  the selector matches, is listed but left out of the settle and arm checks, its imageID too. So is a Failed or
+  Succeeded pod, listed with a `!Failed` or `!Succeeded` marker: an evicted pod of an old ReplicaSet keeps its hash
+  until pod GC, and would otherwise hold the settle back or pass for a rollout at arm. Exit 0 needs a rollout
   seen: the settled hash is not the one hash every pod carried at arm time (the first pods read that succeeded, so an
   unreachable cluster or a failed read at arm only defers it). A resize or a pod restart keeps the hash, so neither
   counts; a template change, `kubectl rollout restart` included, mints a new one. Any read with two or more hashes (a
@@ -454,7 +456,7 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   stays news, so an end there is still reported once. A log that had ended, or whose
   watch was gone, when a watcher took the logs is not new, unless that happened after the session's previous log
   follower finished: on finishing, it writes the logs it still followed to `heartbeat-watch/<session>.exited`, then
-  `# <log>` for each other log of the session it knew (its mtime is the finish time), and the next follower reports, on its first sweep, an ended or gone log listed there or
+  `# <log>` for each log it reported (an arm baseline gets no line; its mtime is the finish time), and the next follower reports, on its first sweep, an ended or gone log listed there or
   written after it (a merge in the gap between two watchers, which `--audit` no longer lists, still wakes the
   session). A watch detached after arming, or a re-detach of a PR (a new first line), or a live watch claimed by this
   session's `--detach` (re-claimed after a restart, or one with no owner), is followed from its first line on the next

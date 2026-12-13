@@ -11,7 +11,8 @@
 # replicas and every pod runs one imageID (none pending) on one pod-template-hash, or 0 replicas and no pods. A pod's
 # imageID is that of the container named like spec containers[0], so an injected sidecar cannot stand in for the app.
 # A pod with no pod-template-hash label (a debug pod the selector matches) is shown but left out of the settle and arm
-# checks, its imageID too.
+# checks, its imageID too. So is a finished pod, shown with a !Failed or !Succeeded marker: an evicted pod of an old
+# ReplicaSet keeps its hash until pod GC.
 # Exit 0 (one line) needs a rollout seen: the settled hash is not the one hash every pod carried at arm time (the
 # first pods read that succeeded). A resize or a pod restart keeps the hash; a template change, `kubectl rollout
 # restart` included, mints a new one. Any read with two or more hashes (a rollout in progress, at arm or later) is a
@@ -130,13 +131,15 @@ while true; do
     # same image in old and new pods. Only a valid container name goes into the jsonpath; any other falls back to [0].
     status='containerStatuses[0]'
     [[ "$cname" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] && status="containerStatuses[?(@.name==\"$cname\")]"
-    # <pod>@<imageID>#<pod-template-hash>, one pod per line.
-    each="{.metadata.name}@{.status.$status.imageID}#{.metadata.labels.pod-template-hash}{\"\\n\"}"
+    # <pod>@<imageID>#<pod-template-hash>!<phase>, one pod per line.
+    each="{.metadata.name}@{.status.$status.imageID}#{.metadata.labels.pod-template-hash}!{.status.phase}{\"\\n\"}"
     if [[ -n "$selector" ]] && raw=$(kubectl --context "$CTX" -n "$NS" get pods -l "$selector" \
         --request-timeout=15s 2>/dev/null -o jsonpath="{range .items[*]}$each{end}"); then
-      # imageID is <repo>@sha256:<64 hex>: keep 12 hex; empty between the @ and the # is pending.
+      # imageID is <repo>@sha256:<64 hex>: keep 12 hex; empty between the @ and the # is pending. The phase stays
+      # only as a !Failed or !Succeeded marker: a finished pod (evicted, or run to completion) that lingers until pod
+      # GC.
       pods=$(sed -E '/^$/d; s|@.*sha256:([0-9a-f]{12})[0-9a-f]*#|@\1#|; s|@#|@pending#|' <<<"$raw" \
-        | sort | paste -sd, -)
+        | sed -E '/!(Failed|Succeeded)$/!s/![^!]*$//' | sort | paste -sd, -)
       [[ -z "$pods" ]] && pods="none"
       if [[ -z "$pods_prev" ]]; then
         echo "$(date -u +%H:%M:%SZ) $NS/$DEPLOY pods $pods"
@@ -152,11 +155,13 @@ while true; do
     # Whole numbers only reach the arithmetic; expanded, so an unguarded empty value is an error, not a silent 0.
     # shellcheck disable=SC2004
     [[ "$obs $gen" =~ ^[0-9]+\ [0-9]+$ ]] && (( $obs >= $gen )) && observed=1
-    # The Deployment's own pods: those with a hash. A pod with none (a debug pod the selector matches) is ignored,
-    # its imageID too; "none" when no own pod is left, empty when the pods read failed.
+    # The Deployment's own pods: those with a hash that have not finished. A pod with no hash (a debug pod the
+    # selector matches) is ignored, its imageID too, and so is a Failed or Succeeded one: an old ReplicaSet's evicted
+    # pod keeps its hash until pod GC, and counted it would hold the settle back or pass for a rollout at arm.
+    # "none" when no own pod is left, empty when the pods read failed.
     own=""
     if [[ -n "$pods" ]]; then
-      own=$(tr , '\n' <<<"$pods" | sed '/#$/d' | paste -sd, -)
+      own=$(tr , '\n' <<<"$pods" | sed -E '/#$/d; /!(Failed|Succeeded)$/d' | paste -sd, -)
       [[ -z "$own" ]] && own="none"
     fi
     # Each pod is <pod>@<id>#<hash>; "none" has neither.
