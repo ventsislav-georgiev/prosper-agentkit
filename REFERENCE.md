@@ -450,10 +450,11 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   saw the other's pid file yet), the loser stops following on its next sweep; when the follower exits, the next one
   takes the logs over on its next sweep, as an arm would; and a follower that finds `<session>.exited` written since
   its previous sweep (the other one reported an end and exited) takes the logs over afresh, so that end is not
-  reported twice. A log that had ended, or whose
+  reported twice; a log it still followed that the record does not name (picked up after the other one's last scan)
+  stays news, so an end there is still reported once. A log that had ended, or whose
   watch was gone, when a watcher took the logs is not new, unless that happened after the session's previous log
-  follower finished: on finishing, it writes the logs it still followed to `heartbeat-watch/<session>.exited` (its
-  mtime is the finish time), and the next follower reports, on its first sweep, an ended or gone log listed there or
+  follower finished: on finishing, it writes the logs it still followed to `heartbeat-watch/<session>.exited`, then
+  `# <log>` for each other log of the session it knew (its mtime is the finish time), and the next follower reports, on its first sweep, an ended or gone log listed there or
   written after it (a merge in the gap between two watchers, which `--audit` no longer lists, still wakes the
   session). A watch detached after arming, or a re-detach of a PR (a new first line), or a live watch claimed by this
   session's `--detach` (re-claimed after a restart, or one with no owner), is followed from its first line on the next
@@ -463,6 +464,8 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   Upgrade note (0.4.36): the gap record moved from `heartbeat-watch/<session>.<project>.exited` to
   `heartbeat-watch/<session>.exited`, so a watch that ended during the upgrade from 0.4.35 to 0.4.36 is treated as
   baseline once (no wake); `pr-watch.sh --audit` still lists a PR from it that owes an action.
+  Upgrade note (after 0.4.41): a record written by 0.4.41 or older has no `# <log>` lines, so a follower that re-takes from
+  one may report an end the exited follower already reported a second time, once.
 
 ## Requirements
 

@@ -18,13 +18,14 @@
 # file, from before them, by its start line "starting by <DCH_SESSION>"), and exits 0 when one gets its end line (its
 # last PR_WATCH_FOLLOW_TAIL (150) lines and its exit code, each line prefixed "repo#n: ") or its watch pid is gone with
 # no end line ("repo#n: watch gone, re-arm"). A log that had ended, or whose watch was gone, at arm time is not new,
-# unless that happened after the session's previous log follower finished (the logs it still followed, and its finish
-# time, are kept in <state>/<session>.exited): that is reported on the first sweep. A watch detached, or claimed by this
+# unless that happened after the session's previous log follower finished (the logs it still followed, "# <log>" for
+# the others it knew, and its finish time, are kept in <state>/<session>.exited): that is reported on the first sweep. A watch detached, or claimed by this
 # session's `pr-watch.sh --detach` (after a restart renamed the session, or one with no owner), after arming is picked
 # up on the next sweep; one re-claimed by another session is dropped; <log>.1 is never read. Only the session's oldest
 # live watcher (by pid-file age, a tie in the same second to the lower pid) follows the logs, so a session watching two
 # projects is woken once per end. Each sweep checks it again: a watcher that is no longer the oldest stops following;
-# when the follower exits, the next one takes the logs over on its next sweep, as at arm.
+# when the follower exits, the next one takes the logs over on its next sweep, as at arm. A follower that finds a newer
+# record re-takes the logs the same way, but a log it still followed that the record does not name stays news.
 #
 # Business hours only: outside HEARTBEAT_WATCH_DAYS (default 1-5, Mon-Fri) and HEARTBEAT_WATCH_HOURS (default 8-19,
 # local, the status line's window) it pauses (no sweep, no exit, the deadline stopped) and sweeps again when the window
@@ -190,7 +191,10 @@ finish() {
   shift
   [[ -n "$nap_pid" ]] && kill "$nap_pid" 2>/dev/null
   if [[ -n "$scanned" ]]; then
-    for ((i = 0; i < ${#o_path[@]}; i++)); do [[ -z "${o_on[i]}" ]] || echo "${o_path[i]}"; done >"$exitf.$$" &&
+    # The logs it still followed, then "# <log>" for each other log of the session it knew (baseline or reported).
+    for ((i = 0; i < ${#o_path[@]}; i++)); do
+      if [[ -n "${o_on[i]}" ]]; then echo "${o_path[i]}"; elif [[ "${o_who[i]}" == "$owned_by" ]]; then echo "# ${o_path[i]}"; fi
+    done >"$exitf.$$" &&
       mv -f "$exitf.$$" "$exitf"
   fi
   printf '%s\n' "$@" | tee "$state/$key.$$.out"
@@ -322,7 +326,8 @@ scan_logs() {
       if [[ "$last" == *" detached watch ended, exit "* ]] || { [[ -n "${o_pid[oi]}" ]] && ! watch_alive "${o_pid[oi]}"; }; then
         # Ended or gone since the previous watcher finished (it still followed the log, or the log was written after):
         # news, reported from the first byte on the first sweep. Otherwise it is the baseline.
-        [[ -f "$exitf" ]] && { grep -qxF "$f" "$exitf" || [[ "$f" -nt "$exitf" ]]; } || o_on[oi]=
+        # A log this watcher still followed before a re-take, and that the record does not name, is news too ($keep).
+        grep -qxF "$f" <<<"$keep" || { [[ -f "$exitf" ]] && { grep -qxF "$f" "$exitf" || [[ "$f" -nt "$exitf" ]]; }; } || o_on[oi]=
       else
         o_off[oi]=$(wc -c <"$f" | tr -d ' ')
       fi
@@ -377,6 +382,7 @@ sweep_audit && { base_audit=$audit; have_audit=1; }
 last_audit=$SECONDS
 # Only the session's first watcher follows its logs (scanned set); another one takes them over, as at arm, on the first
 # sweep after the first is gone.
+keep=
 first_watcher && { scan_logs 1; scanned=1; }
 
 # Sets $dow (1-7) and $sod (local seconds since midnight). HEARTBEAT_WATCH_CLOCK (tests) prints what date does here.
@@ -439,6 +445,14 @@ while :; do
   # drops its logs (it writes no record), and takes them over again from scratch when it becomes the follower.
   if first_watcher; then
     if [[ -z "$scanned" || (-f "$exitf" && "$exitf" -nt "$mark") ]]; then
+      # Its own still-followed logs that the record does not name (the exited one never knew them) stay news: an end
+      # there is owed to this watcher. One the record names as known and not followed, that one reported or had as
+      # baseline.
+      keep=
+      for ((i = 0; i < ${#o_path[@]}; i++)); do
+        [[ -n "${o_on[i]}" ]] && ! grep -qxF -e "${o_path[i]}" -e "# ${o_path[i]}" "$exitf" 2>/dev/null &&
+          keep+="${o_path[i]}"$'\n'
+      done
       drop_logs
       scan_logs 1
       scanned=1
