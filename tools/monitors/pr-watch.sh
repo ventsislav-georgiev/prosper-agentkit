@@ -16,12 +16,19 @@
 #
 # --detach starts the same watch in its own session (nohup, setsid, stdin from /dev/null), appending to
 # $KIT_STATE_DIR/pr-watch/<owner>/<repo>/<n>.log, prints the pid and the log path, and exits 0. It outlives the shell,
-# the Monitor and the session that started it, so a Monitor expiry never stops a merge: follow it with --follow (or
-# a Monitor on `tail -n +1 -F <log>` for every line live). A PR that already has a live watcher gets none; its log path is printed. Each detached run
-# starts a fresh log; the previous run's is kept as <log>.1.
+# the Monitor and the session that started it, so a Monitor expiry never stops a merge: the session's heartbeat-watch.sh
+# wakes it when the watch ends (the owner, DCH_SESSION, is in <log>.owner and ends the start line: "starting by <s>");
+# without one, follow it with --follow (or a Monitor on `tail -n +1 -F <log>` for every line live). A PR that already
+# has a live watcher gets none; its log path is printed. A detached one owned by another session is re-claimed for
+# this one (<log>.owner rewritten, "owner now <s>" logged) only when that owner has no live heartbeat-watch.sh and
+# this session is it renamed by a restart (a trailing -<digits> added or bumped), so a restarted session's re-detach
+# makes its heartbeat follow the watches armed before the restart; otherwise it says "owned by <s>; left with it".
+# Each detached run starts a fresh log; the previous run's is kept as
+# <log>.1 (its owner file as <log>.1.owner).
 #
 # --follow blocks until the detached watch's log gets its end line, printing its last PR_WATCH_FOLLOW_TAIL (150) lines
-# and every new one, then exits with the watch's own code (0 merged/closed, 3 the author owes the line above). Run it as one background command: it
+# and every new one, then exits with the watch's own code (0 merged/closed, 3 the author owes the line above). It is
+# for one PR outside a heartbeat (heartbeat-watch.sh follows a session's own logs). Run it as one background command: it
 # notifies once, has no Monitor cap, and exits 1 when the watch died without an end line. Given a PR, it follows that
 # PR's log. --threads prints every unresolved review thread of a PR once: id, path:line, opener, first line.
 #
@@ -95,23 +102,87 @@ target() {
   fi
 }
 
+# set_owner <log>: <log>.owner names the session whose heartbeat-watch.sh follows the log (written whole, then moved).
+set_owner() { printf '%s\n' "$DCH_SESSION" >"$1.owner.$$" && mv -f "$1.owner.$$" "$1.owner"; }
+
+# log_owner <log>: its current owner: <log>.owner, else the start line's "by <session>" (a log from before .owner).
+log_owner() {
+  local o=
+  if [[ -f "$1.owner" ]]; then
+    { read -r o <"$1.owner"; } 2>/dev/null
+  else
+    { read -r o <"$1"; } 2>/dev/null
+    [[ "$o" == *" starting by "* ]] && o=${o##* starting by } || o=
+  fi
+  echo "$o"
+}
+
+# owner_heard <session>: the session has a live heartbeat-watch.sh, so it is woken when its watches end. Its pid files
+# are <kit state>/heartbeat-watch/<session>.<project>.pid; one counts when, as in heartbeat-watch.sh's live_pid, its
+# pid is alive and runs heartbeat-watch.sh <project> (not a reused pid).
+owner_heard() {
+  local f prj pid
+  for f in "${KIT_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/prosper-agentkit}/heartbeat-watch/$1".*.pid; do
+    prj=${f##*/} prj=${prj#"$1".} prj=${prj%.pid}
+    pid=$(cat "$f" 2>/dev/null) || continue # also a glob that matched nothing
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    kill -0 "$pid" 2>/dev/null || continue
+    ps -p "$pid" -o args= 2>/dev/null | awk -v p="$prj" '{for (i = 1; i < NF; i++)
+      if ($i ~ /heartbeat-watch\.sh$/ && $(i + 1) == p) f = 1} END {exit !f}' && return 0
+  done
+  return 1
+}
+
+# renamed <old> <new>: <new> can be session <old> restarted under a new name. dch adds or bumps a trailing -<digits>
+# when it restarts a session whose name is in use (sec-1 -> sec-1-2 -> sec-1-3): one name is the other with one
+# trailing -<digits> removed, or both are equal with one removed each. This also matches two distinct sessions such
+# as perf-1 and perf-2; the live-heartbeat check (owner_heard) is what guards that case.
+renamed() {
+  local a=$1 b=$2
+  [[ "$a" =~ -[0-9]+$ ]] && a=${a%-*}
+  [[ "$b" =~ -[0-9]+$ ]] && b=${b%-*}
+  [[ "$1" == "$b" || "$a" == "$2" || "$a" == "$b" ]]
+}
+
 detach() {
-  local pr="${1:-}" repo num key dir logf live pid self
+  local pr="${1:-}" repo num key dir logf live pid self by wpid o
   target "--detach <pr-number|url> [owner/repo] [local-repo-dir]" "$pr" "${2:-}" || return
   key="$repo#$num"
   logf=$(watch_log "$repo" "$num")
   dir="${logf%/*}"
-  live=$(live_watchers | awk -v k="$key" '$1 == k {print $2; exit}')
+  live=$(live_watchers | awk -v k="$key" '$1 == k {print $2}')
   if [[ -n "$live" ]]; then
-    echo "pr-watch: $key already has a live watcher (pid $live); none started"
+    echo "pr-watch: $key already has a live watcher (pid ${live%%$'\n'*}); none started"
+    # A restarted session (a new DCH_SESSION) re-detaches its PRs: the live detached watch becomes its own, so its
+    # heartbeat-watch.sh follows it. Only the log's own watch is re-claimed, not a plain run's. Every session pushes
+    # as the same user, so --audit lists other sessions' PRs too, and their re-detach must not take a watch from an
+    # owner that is still woken by it: re-claimed only when the owner has no live heartbeat and this is it renamed.
+    wpid=$(sed -n 's/.* detached watch started (pid \([0-9]*\))$/\1/p' "$logf" 2>/dev/null | tail -n 1)
+    o=$(log_owner "$logf")
+    if [[ "${DCH_SESSION:-}" =~ ^[0-9A-Za-z._-]{1,64}$ && -n "$wpid" ]] && grep -qxF "$wpid" <<<"$live" &&
+      [[ "$o" != "$DCH_SESSION" ]]; then
+      if ! owner_heard "$o" && renamed "$o" "$DCH_SESSION" && set_owner "$logf"; then
+        echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) detached watch of $key: owner now $DCH_SESSION" >>"$logf"
+        echo "pr-watch: $key owner now $DCH_SESSION"
+      else
+        echo "pr-watch: $key owned by ${o:-no session}; left with it"
+      fi
+    fi
     echo "log: $logf"
     return 0
   fi
   (umask 077 && mkdir -p "$dir") || return 1
   self="$(cd "$(dirname "$0")" && pwd -P)/${0##*/}"
   # A fresh log per run: a follower reads from line 1, so an old run's owed-action and "ended" lines must not be in it.
+  # The old run's owner file goes with it (after the log, so no scan pairs the old owner with the new run).
   [[ -e "$logf" ]] && { mv -f "$logf" "$logf.1" || return 1; }
-  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) detached watch of $key starting" >>"$logf"
+  [[ -e "$logf.owner" ]] && { mv -f "$logf.owner" "$logf.1.owner" || return 1; }
+  # The owner (DCH_SESSION) ends the line and is kept in <log>.owner, which a re-claim rewrites: heartbeat-watch.sh
+  # follows the logs its own session owns.
+  by=
+  [[ "${DCH_SESSION:-}" =~ ^[0-9A-Za-z._-]{1,64}$ ]] && by=" by $DCH_SESSION"
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) detached watch of $key starting$by" >>"$logf"
+  [[ -n "$by" ]] && set_owner "$logf"
   # nohup: no SIGHUP; setsid: its own session and process group, so nothing that kills the caller's group reaches it.
   PR_WATCH_DETACHED=1 nohup perl -e 'use POSIX (); POSIX::setsid(); exec @ARGV or die "exec: $!\n"' \
     /bin/bash "$self" "$num" "$repo" ${3:+"$3"} </dev/null >>"$logf" 2>&1 &

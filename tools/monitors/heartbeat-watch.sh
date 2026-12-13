@@ -13,12 +13,23 @@
 # not a change: it stays quiet. --no-stamp: only the model's own plan stamps the heartbeat, so the status line still
 # goes red when the model has not run.
 #
+# It is also the session's notifier for its own detached PR watches (no `pr-watch.sh --follow` shell per PR): each
+# sweep reads the new lines of the pr-watch logs this session owns (<log>.owner names DCH_SESSION; a log with no owner
+# file, from before them, by its start line "starting by <DCH_SESSION>"), and exits 0 when one gets its end line (its
+# last PR_WATCH_FOLLOW_TAIL (150) lines and its exit code, each line prefixed "repo#n: ") or its watch pid is gone with
+# no end line ("repo#n: watch gone, re-arm"). A log that had ended, or whose watch was gone, at arm time is not new,
+# unless that happened after this session and project's previous watcher finished (the logs it still followed, and its
+# finish time, are kept in <state>/<session>.<project>.exited): that is reported on the first sweep. A
+# watch detached, or re-claimed by this session's `pr-watch.sh --detach` (after a restart renamed the session), after
+# arming is picked up on the next sweep; one re-claimed by another session is dropped; <log>.1 is never read.
+#
 # Business hours only: outside HEARTBEAT_WATCH_DAYS (default 1-5, Mon-Fri) and HEARTBEAT_WATCH_HOURS (default 8-19,
 # local, the status line's window) it pauses (no sweep, no exit, the deadline stopped) and sweeps again when the window
 # opens, so a flag raised overnight wakes the session in the morning.
 #
 # One watcher per session (DCH_SESSION) and project: a start that finds a live one says so and follows it (waits for
-# its end and prints its result), so re-arming cannot stack watchers. --check says whether one is live (0) or not (1).
+# its end and prints its result), so re-arming cannot stack watchers; a lock makes two starts at the same instant one
+# watcher and one follower. A signal writes its result at once. --check says whether one is live (0) or not (1).
 #
 # Exits 0 new flag(s) or deadline, 1 a followed watcher ended with no result, 2 the first plan failed (not armed),
 # 64 usage.
@@ -68,9 +79,16 @@ prw="${HEARTBEAT_WATCH_PR_WATCH:-}"
 
 session="${DCH_SESSION:-}"
 [[ "$session" =~ ^[0-9A-Za-z._-]{1,64}$ ]] || session=nosession
+# A session with no valid DCH_SESSION owns no pr-watch log.
+owned_by=
+[[ "${DCH_SESSION:-}" =~ ^[0-9A-Za-z._-]{1,64}$ ]] && owned_by=$DCH_SESSION
 state="${KIT_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/prosper-agentkit}/heartbeat-watch"
 key="$session.$project"
 pidf="$state/$key.pid"
+# Written when an armed watcher finishes (its mtime is that time): the logs it still followed, one path per line. The
+# next arm reads it, so a watch that ended or went in the gap between two watchers is news, not baseline.
+exitf="$state/$key.exited"
+scanned=
 
 # The pid in the pid file when that process is alive and is a heartbeat-watch.sh of this project (not a reused pid).
 live_pid() {
@@ -82,11 +100,28 @@ live_pid() {
   echo "$pid"
 }
 
-if pid=$(live_pid); then
-  if [[ -n "$check" ]]; then
+if [[ -n "$check" ]]; then
+  if pid=$(live_pid); then
     echo "heartbeat-watch: $project is watched (pid $pid)"
     exit 0
   fi
+  echo "heartbeat-watch: no live watcher for $project; arm one"
+  exit 1
+fi
+
+# Arming is the live-pid check plus the pid-file write; a mkdir lock makes the pair atomic, so two arms at the same
+# instant leave one watcher and one follower. The section takes milliseconds: a lock older than 5 s is a crashed arm's.
+(umask 077 && mkdir -p "$state") || exit 1
+lock="$state/$key.lock"
+tries=0
+until mkdir "$lock" 2>/dev/null; do
+  tries=$((tries + 1))
+  ((tries > 50)) && { rmdir "$lock" 2>/dev/null; tries=0; continue; }
+  /bin/sleep 0.1
+done
+unlock() { rmdir "$lock" 2>/dev/null; }
+if pid=$(live_pid); then
+  unlock
   echo "heartbeat-watch: $project already watched (pid $pid); following it, no second watcher"
   while kill -0 "$pid" 2>/dev/null; do sleep "$follow_every"; done
   if [[ -f "$state/$key.$pid.rc" ]]; then
@@ -96,21 +131,38 @@ if pid=$(live_pid); then
   echo "heartbeat-watch: the watcher (pid $pid) ended with no result; re-arm it"
   exit 1
 fi
-if [[ -n "$check" ]]; then
-  echo "heartbeat-watch: no live watcher for $project; arm one"
+
+rm -f "$state/$key".*.out "$state/$key".*.rc
+if ! { echo $$ >"$pidf.$$" && mv -f "$pidf.$$" "$pidf"; }; then
+  unlock
   exit 1
 fi
-
-(umask 077 && mkdir -p "$state") || exit 1
-rm -f "$state/$key".*.out "$state/$key".*.rc
-echo $$ >"$pidf.$$" && mv -f "$pidf.$$" "$pidf" || exit 1
-cleanup() { [[ "$(cat "$pidf" 2>/dev/null)" == "$$" ]] && rm -f "$pidf"; }
+unlock
+mark="$state/$key.$$.mark"
+cleanup() {
+  [[ "$(cat "$pidf" 2>/dev/null)" == "$$" ]] && rm -f "$pidf"
+  rm -f "$mark" "$mark.new"
+}
 trap cleanup EXIT
+
+# nap <s>: a sleep the signal trap does not wait for (bash runs a trap only between foreground commands).
+nap_pid=
+nap() {
+  sleep "$1" &
+  nap_pid=$!
+  wait "$nap_pid"
+  nap_pid=
+}
 
 # finish <code> <line>...: print the result, keep it for a follower, exit.
 finish() {
-  local code=$1
+  local code=$1 i
   shift
+  [[ -n "$nap_pid" ]] && kill "$nap_pid" 2>/dev/null
+  if [[ -n "$scanned" ]]; then
+    for ((i = 0; i < ${#o_path[@]}; i++)); do [[ -z "${o_on[i]}" ]] || echo "${o_path[i]}"; done >"$exitf.$$" &&
+      mv -f "$exitf.$$" "$exitf"
+  fi
   printf '%s\n' "$@" | tee "$state/$key.$$.out"
   echo "$code" >"$state/$key.$$.rc"
   exit "$code"
@@ -174,6 +226,114 @@ sweep_audit() {
   audit=$(audit_keys <<<"$out")
 }
 
+# The session's own detached pr-watch logs: pr-watch.sh --detach writes the owner (DCH_SESSION) to <log>.owner and ends
+# the first line with "starting by <DCH_SESSION>". Kept by path in parallel arrays (macOS /bin/bash 3.2 has no
+# associative ones): first line, owner, bytes read, watch pid, followed or not. Only the arm-time scan reads every log's
+# first line and owner; later scans read those of a log or owner file changed since the previous scan (a new log, a
+# re-detach that rotated the old run to <log>.1, never read, or a re-claim), and the followed logs only from their read
+# offset on.
+prdir="${KIT_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/prosper-agentkit}/pr-watch"
+cap="${PR_WATCH_FOLLOW_TAIL:-150}"
+[[ "$cap" =~ ^[0-9]+$ ]] || cap=150
+o_path=() o_head=() o_who=() o_off=() o_pid=() o_on=()
+
+# Sets oi to the index of path $1, or -1.
+o_find() {
+  oi=${#o_path[@]}
+  while ((--oi >= 0)); do [[ "${o_path[oi]}" == "$1" ]] && return; done
+}
+
+# watch_alive <pid>: alive and still a pr-watch.sh (not a reused pid).
+watch_alive() {
+  kill -0 "$1" 2>/dev/null && [[ " $(ps -o args= -p "$1" 2>/dev/null) " == *pr-watch.sh* ]]
+}
+
+watch_pid() { sed -n '1,5s/.* detached watch started (pid \([0-9]*\))$/\1/p' "$1" 2>/dev/null | tail -n 1; }
+
+# owner_of <log> <first line>: sets w to the log's current owner: <log>.owner (pr-watch.sh --detach writes it at start
+# and rewrites it when another session re-claims the live watch), else the start line's "by <session>" (older logs).
+owner_of() {
+  w=
+  if [[ -f "$1.owner" ]]; then
+    { read -r w <"$1.owner"; } 2>/dev/null
+  elif [[ "$2" == *" detached watch of "*" starting by "* ]]; then
+    w=${2##* starting by }
+  fi
+}
+
+# scan_logs [arm]: learn the owner of each new or changed log (the log or its owner file changed since the last scan).
+# At arm a log that already ended, or whose watch is gone, is the baseline and not followed. Later, a run that becomes
+# this session's (new, re-detached, or re-claimed from another session) is followed from its first byte: a re-claim
+# is only of a live watch, so its earlier lines hold no end line but one written in that same instant. A run
+# re-claimed by another session is no longer followed.
+scan_logs() {
+  local arm=${1:-} f h w last
+  [[ -n "$owned_by" ]] || return 0
+  touch "$mark.new" 2>/dev/null
+  for f in "$prdir"/*/*/*.log; do
+    [[ -f "$f" ]] || continue # no log at all: the glob stays a pattern
+    [[ -n "$arm" || ! "$mark" -nt "$f" || (-f "$f.owner" && ! "$mark" -nt "$f.owner") ]] || continue
+    h=
+    { read -r h <"$f"; } 2>/dev/null
+    owner_of "$f" "$h"
+    o_find "$f"
+    if ((oi >= 0)); then
+      [[ "$h" == "${o_head[oi]}" && "$w" == "${o_who[oi]}" ]] && continue
+    else
+      [[ "$w" == "$owned_by" ]] || continue
+      oi=${#o_path[@]}; o_path[oi]=$f
+    fi
+    o_head[oi]=$h o_who[oi]=$w o_off[oi]=0 o_pid[oi]=$(watch_pid "$f") o_on[oi]=
+    [[ "$w" == "$owned_by" ]] || continue
+    o_on[oi]=1
+    if [[ -n "$arm" ]]; then
+      last=$(tail -n 1 "$f")
+      if [[ "$last" == *" detached watch ended, exit "* ]] || { [[ -n "${o_pid[oi]}" ]] && ! watch_alive "${o_pid[oi]}"; }; then
+        # Ended or gone since the previous watcher finished (it still followed the log, or the log was written after):
+        # news, reported from the first byte on the first sweep. Otherwise it is the baseline.
+        [[ -f "$exitf" ]] && { grep -qxF "$f" "$exitf" || [[ "$f" -nt "$exitf" ]]; } || o_on[oi]=
+      else
+        o_off[oi]=$(wc -c <"$f" | tr -d ' ')
+      fi
+    fi
+  done
+  mv -f "$mark.new" "$mark" 2>/dev/null
+}
+
+# The last $cap lines of log $1, each prefixed with "$2: ".
+log_tail() {
+  local n
+  n=$(wc -l <"$1" | tr -d ' ')
+  ((n > cap)) && echo "$2: … $((n - cap)) earlier lines not shown; full log: $1"
+  tail -n "$cap" "$1" | awk -v k="$2" '{print k ": " $0}'
+}
+
+# Sets $ended to the lines for each followed log that got its end line, or whose watch is gone without one.
+check_logs() {
+  local i f k chunk rc LC_ALL=C
+  ended=
+  for ((i = 0; i < ${#o_path[@]}; i++)); do
+    [[ -n "${o_on[i]}" ]] || continue
+    f=${o_path[i]}
+    k=${f#"$prdir"/} k=${k%.log} k="${k%/*}#${k##*/}"
+    chunk=$(tail -c +$((o_off[i] + 1)) "$f" 2>/dev/null; echo x)
+    chunk=${chunk%x}
+    # Only whole lines: a line still being written is read on the next sweep.
+    [[ "$chunk" == *$'\n'* ]] && chunk=${chunk%$'\n'*}$'\n' || chunk=
+    o_off[i]=$((o_off[i] + ${#chunk}))
+    [[ -n "${o_pid[i]}" ]] || o_pid[i]=$(watch_pid "$f")
+    rc=$(sed -n 's/.* detached watch ended, exit \([0-9]*\).*/\1/p' <<<"$chunk" | tail -n 1)
+    if [[ -z "$rc" && -n "${o_pid[i]}" ]] && ! watch_alive "${o_pid[i]}"; then
+      # The end line is written by the watch's EXIT trap; it may have landed after the read above.
+      rc=$(tail -c +$((o_off[i] + 1)) "$f" 2>/dev/null | sed -n 's/.* detached watch ended, exit \([0-9]*\).*/\1/p' | tail -n 1)
+      [[ -n "$rc" ]] || { ended="${ended:+$ended$'\n'}$k: watch gone, re-arm"; o_on[i]=; continue; }
+    fi
+    [[ -n "$rc" ]] || continue
+    ended="${ended:+$ended$'\n'}$(log_tail "$f" "$k")"$'\n'"$k: exit $rc"
+    o_on[i]=
+  done
+}
+
 armed=$(date -u +%H:%MZ)
 plan_err=
 if ! sweep_plan; then
@@ -184,6 +344,8 @@ base_plan=$plan
 base_audit= have_audit=
 sweep_audit && { base_audit=$audit; have_audit=1; }
 last_audit=$SECONDS
+scan_logs 1
+scanned=1
 
 # Sets $dow (1-7) and $sod (local seconds since midnight). HEARTBEAT_WATCH_CLOCK (tests) prints what date does here.
 clock() {
@@ -210,7 +372,7 @@ while :; do
   clock
   if ((dow < day1 || dow > day2 || sod < open_s || sod >= close_s)); then
     n=$(to_open)
-    sleep $((n < interval ? n : interval))
+    nap $((n < interval ? n : interval))
     due=1
     continue
   fi
@@ -221,7 +383,7 @@ while :; do
   if [[ -z "$due" ]]; then
     n=$((left < interval ? left : interval))
     ((n > close_s - sod)) && n=$((close_s - sod))
-    sleep "$n"
+    nap "$n"
     used=$((used + n)) due=1
     continue
   fi
@@ -239,9 +401,13 @@ while :; do
       fi
     fi
   fi
+  scan_logs
+  check_logs
+  out=()
   if [[ -n "$found" ]]; then
     n=$(grep -c '' <<<"$found")
-    finish 0 "heartbeat-watch: $project: $n line(s) with a flag new since $armed:" "$found" \
-      "heartbeat-watch: act on them, sweep, then re-arm"
+    out=("heartbeat-watch: $project: $n line(s) with a flag new since $armed:" "$found")
   fi
+  [[ -n "$ended" ]] && out+=("heartbeat-watch: detached PR watch(es) of $owned_by ended or gone since $armed:" "$ended")
+  ((${#out[@]})) && finish 0 "${out[@]}" "heartbeat-watch: act on them, sweep, then re-arm"
 done

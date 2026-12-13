@@ -351,18 +351,33 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   (nohup, setsid, stdin from `/dev/null`), so it outlives the shell, the Monitor and the session that started it. It
   appends to `$KIT_STATE_DIR/pr-watch/<owner>/<repo>/<n>.log` (folder 0700; without `KIT_STATE_DIR`,
   `${XDG_DATA_HOME:-~/.local/share}/prosper-agentkit`), prints the pid and the log path, and exits 0. Each run starts a fresh log (the previous run's moves to `<n>.log.1`), so a
-  follower never shows an old run's end lines. A PR that already
-  has a live watcher gets none; its log path is printed. The log's last line says how the watch ended
+  follower never shows an old run's end lines. The log's first line, `detached watch of <owner/repo>#<n> starting by
+  <session>`, names the session that detached it (`DCH_SESSION`, when it matches `[0-9A-Za-z._-]{1,64}`; without one
+  the line ends at `starting`), so that session's `heartbeat-watch.sh` follows it. The current owner is kept in
+  `<n>.log.owner` (written whole, then moved into place; a re-detach moves it with the log to `<n>.log.1.owner`). A PR
+  that already has a live watcher gets none; its log path is printed. When that watcher is the log's detached watch and
+  `DCH_SESSION` (valid) is not its owner, it is re-claimed only when the owner can no longer be woken by it: the owner
+  has no live `heartbeat-watch.sh` (no `heartbeat-watch/<owner>.<project>.pid` whose pid is alive and runs
+  `heartbeat-watch.sh <project>`), and the new name is the owner renamed by a restart (dch adds or bumps a trailing
+  `-<digits>`: one name is the other with one trailing `-<digits>` removed, or both are equal with one removed each).
+  Then `<n>.log.owner` names the new session and the log gets a `detached watch of <owner/repo>#<n>: owner now
+  <session>` line, so re-running `--detach` on every open PR after a restart hands the live watches to the new
+  session's heartbeat. Every session pushes as the same GitHub user, so `--audit` lists other sessions' PRs too; their
+  watches stay with them (`owned by <session>; left with it`). The rename match also pairs distinct sessions such as
+  `perf-1` and `perf-2`; the live-heartbeat check guards that case. The same owner, or no valid `DCH_SESSION`, changes
+  nothing. The log's last line says how the watch ended
   (`exit 0 (MERGED)`, `(CLOSED)`, or `(stopped by SIGTERM, not merged)`). A plain
   `pr-watch.sh <n> <owner/repo>` run while that detached watch is live neither stops it nor watches: it logs
   `detached watcher live (pid N), following its log: <log>` and becomes `tail -n +1 -F <log>`. This is how to
-  arm it; follow it with `--follow` below. The merge never depends on the follower.
+  arm it; the session's `heartbeat-watch.sh` wakes it when the watch ends, or, with no heartbeat running, follow it
+  with `--follow` below. The merge never depends on the follower.
 - `pr-watch.sh --follow <log>` or `--follow <pr-number|url> [owner/repo]`: prints the detached watch's log (one
   `… N earlier lines not shown; full log: <log>` line and the last 150 when it is longer; `PR_WATCH_FOLLOW_TAIL`
   sets 150) and each new line (read every `PR_WATCH_FOLLOW_INTERVAL`, default 10 s), blocks until its end line, then exits
   with the watch's code (0 merged or closed, 3 the author owes the line above). Run it as one background Bash: one
   notification, no 30-minute cap. A watch gone without an end line exits 1. A Monitor on `tail -n +1 -F <log>` stays
-  the option for every line live.
+  the option for every line live. It is for a single PR outside a heartbeat: a session running `heartbeat-watch.sh`
+  needs no `--follow` per PR. It reads logs with or without the `by <session>` owner.
 - `pr-watch.sh --threads <pr-number|url> [owner/repo]`: every unresolved review thread once, headed by the count,
   one line each with its id, `path:line`, opener and first line (held threads marked). Exits 1 when the query
   failed.
@@ -397,8 +412,28 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   (exit 2, with the error). One watcher per session (`DCH_SESSION`) and project, recorded in
   `heartbeat-watch/<session>.<project>.pid` in the kit's state folder: a second start prints `already watched (pid
   N); following it`, waits for that watcher to end and prints its result with its exit code (exit 1 when it ended
-  with none), so re-arming never stacks watchers. `heartbeat-watch.sh --check <project>` exits 0 when one is live,
+  with none), so re-arming never stacks watchers. Arming holds a lock (`<session>.<project>.lock`, a folder; one
+  older than 5 s is a crashed arm's and is broken) around the live-pid check and the pid-file write, so two starts at
+  the same instant leave one watcher and one follower. A TERM, INT or HUP writes the result at once (the sleep runs
+  in the background and is stopped with it). `heartbeat-watch.sh --check <project>` exits 0 when one is live,
   1 when none is. It finds `todo.py` and `pr-watch.sh` in `KIT_BIN`, else next to itself in the kit.
+  It is also the session's one notifier for its own detached PR watches, so a session keeps no `pr-watch.sh
+  --follow` shell per PR. With `DCH_SESSION` set, each sweep also reads the `pr-watch/<owner>/<repo>/<n>.log` logs
+  this session owns: `<n>.log.owner` names it, or, with no owner file (a log from before them), the first line ends
+  `starting by <session>`. At arm it reads each log's first line and owner once, later only those of a log or owner
+  file changed since the previous sweep, and a followed log only from where it last read (whole lines);
+  `<n>.log.1` is never read. It exits 0 when a followed log gets its end line, printing that log's last
+  `PR_WATCH_FOLLOW_TAIL` (default 150) lines and `exit N`, each line prefixed `<owner/repo>#<n>: `, or when a
+  followed watch's pid is gone (or is no longer a `pr-watch.sh`) with no end line: `<owner/repo>#<n>: watch gone,
+  re-arm`. A log that had ended, or whose watch was gone, at arm time is not new, unless that happened after the
+  previous watcher of this session and project finished: on finishing, a watcher writes the logs it still followed to
+  `heartbeat-watch/<session>.<project>.exited` (its mtime is the finish time), and the next arm reports, on its first
+  sweep, an ended or gone log listed there or written after it (a merge in the gap between two watchers, which
+  `--audit` no longer lists, still wakes the session). A watch detached after arming, or a
+  re-detach of a PR (a new first line), or a live watch re-claimed by this session's `--detach`, is followed from its
+  first line on the next sweep (a re-claimed watch was live, so its earlier lines hold no end line); a watch re-claimed
+  by another session is no longer followed. Like the other checks it
+  runs only in the window: a watch that ends at night is reported at the first morning sweep.
 
 ## Requirements
 

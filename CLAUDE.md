@@ -36,9 +36,9 @@ REFERENCE.md lists every script.
   watching with merging off until the operator merges or closes it: ask them (`todo.py ask`) with the checklist, and
   never arm or merge it yourself. A `risk:medium` PR with no `## Rollback` heading exits 3.
   `pr-watch.sh --audit [owner]` lists your open PRs that owe an action or have no live watcher.
-  Arm it with `pr-watch.sh --detach <pr> [owner/repo] [dir]`: the watch runs outside any Monitor and prints its
-  log path; then run `pr-watch.sh --follow <pr> [owner/repo]` as a background Bash: one notification when the watch
-  ends, with its exit code, and no cap. On an exit over threads it lists every unresolved thread; `pr-watch.sh --threads <pr> [owner/repo]` prints that list any time.
+  Arm it with `pr-watch.sh --detach <pr> [owner/repo] [dir]`: the watch runs outside any Monitor. The heartbeat
+  watcher is the notifier for your detached watches; with no heartbeat, a background
+  `pr-watch.sh --follow <pr>` follows one PR. On an exit over threads it lists every unresolved thread; `pr-watch.sh --threads <pr> [owner/repo]` prints that list any time.
 - `$KIT_BIN/gh-run-watch.sh <run-id> [owner/repo]`: one GitHub Actions run to its end.
 - `$KIT_BIN/k8s-deploy-watch.sh <context> <namespace> <deployment>`: a Deployment's ready/desired count.
 
@@ -135,7 +135,7 @@ reprioritised, and every one stays planned and pending until it is done.
   parked entries with their condition, recent drops) and ends with what to do about each flag. A
   status answer is built from its lines, one entry per line, never from session memory.
 - Heartbeat: keep `$KIT_BIN/heartbeat-watch.sh <project>` live as a background Bash; it pauses outside Mon-Fri
-  business hours and exits on a flag new since arming, or at 4 h. On its exit and each heartbeat cron tick (hourly at
+  business hours and exits on a flag new since arming, your PR watch's end, or at 4 h. On its exit and each heartbeat cron tick (hourly at
   an off-minute in those hours: ticks 60 min apart still read the 1h cache; a longer gap lets it lapse and
   rewrites it), sweep (`plan`, `pr-watch.sh --audit`, `ListAgents`, `git worktree list`), act, re-arm it unless `--check` finds it live.
 - Only your `plan` stamps the heartbeat. A red `heartbeat <age>` on the status line means the cron was dropped
@@ -191,7 +191,7 @@ reprioritised, and every one stays planned and pending until it is done.
   the tier defaults to the entry's last dispatch, give `--tier <model>/<effort>` when the review
   covers another worker and `--tier main` for your own work. A conditional pass ("pass with
   required changes") is a fail;
-  when the deliverable is a PR, arm `pr-watch.sh --detach` in the same action and follow it with `pr-watch.sh --follow` in a background Bash (a
+  when the deliverable is a PR, arm `pr-watch.sh --detach` in the same action; your heartbeat reports its end (none: a background `--follow`; a
   worker’s backgrounded processes die when it reports; the detached watch ends itself on merge/close, and so does the follow). Fail →
   entry stays IN PROGRESS; re-dispatch the same entry (after the `--verdict fail` review event; the new dispatch note names the new tier) with the critique, the missing evidence, and
   the narrowed search embedded in the prompt — to a fresh worker that reads the previous worker's
