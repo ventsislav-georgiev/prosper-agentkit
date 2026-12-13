@@ -401,11 +401,14 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   generation, so a status left from the previous rollout never counts), ready, updated and desired replicas are equal
   and every pod runs one imageID, none pending, on one `pod-template-hash`. A pod's imageID is that of the container
   named like the spec's first container, so an injected sidecar listed first cannot hide old app pods. A Deployment
-  scaled to zero settles once observed with no pods left. Exit 0 needs a rollout seen: the settled hash is not the one
-  hash every pod carried at arm time (the first read). A resize or a pod restart keeps the hash, so neither counts; a
-  template change, `kubectl rollout restart` included, mints a new one. Armed mid-rollout (two or more hashes at the
-  first read, as right after the apply), the next settle on any one hash exits 0, a rollback to the old one included. Scaled to zero counts when pods ran at arm. Otherwise,
-  as for a watch armed before the apply that reads the previous rollout, or one armed with no pods read, it exits 5
+  scaled to zero settles once observed with no pods left. A pod with no `pod-template-hash` label, such as a debug pod
+  the selector matches, is listed but left out of the settle and arm checks, its imageID too. Exit 0 needs a rollout
+  seen: the settled hash is not the one hash every pod carried at arm time (the first pods read that succeeded, so an
+  unreachable cluster or a failed read at arm only defers it). A resize or a pod restart keeps the hash, so neither
+  counts; a template change, `kubectl rollout restart` included, mints a new one. Any read with two or more hashes (a
+  rollout in progress, at arm or later) is a rollout seen: the next settle on any one hash exits 0, a rollback to the
+  old one included. Scaled to zero counts when pods ran at arm. Otherwise,
+  as for a watch armed before the apply that reads the previous rollout, it exits 5
   with one `already settled at arm:` line (the image, the hash and the pods at arm; if that is the new image the
   deploy is done, otherwise re-arm after the apply). `K8S_DEPLOY_WATCH_UNTIL` is its deadline in seconds of
   polling (default 14400, 4 h; 0 turns it off), outages included: there it exits 4 with one `deadline:` line naming the

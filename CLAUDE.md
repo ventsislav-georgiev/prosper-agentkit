@@ -27,8 +27,8 @@ Use over POSIX equivalents; POSIX only when portability is required (CI, portabl
 
 Watching a PR, a rollout, or any slow external thing: launch one of these as a background shell
 instead of a fresh poll loop or repeated status checks. They print only state transitions
-(silence means nothing changed) and exit 0 on a terminal state. The kit's REFERENCE.md lists every
-script under Monitors.
+(silence means nothing changed) and exit on a terminal state; the kit's REFERENCE.md has each
+under Monitors, codes too.
 
 - `$KIT_BIN/pr-watch.sh <pr> [owner/repo] [local-repo-dir]`: a PR until MERGED/CLOSED; it reruns
   infrastructure failures, and exits 3 when the author owes the next action (named on its last line).
@@ -119,8 +119,8 @@ session must lose nothing.
   `todo.py questions <project> --status OPEN` is the outstanding list.
 - Record recurring jobs (daily ticks, digests, the heartbeat) with `todo.py schedule add <project> <name> --cron
   '<expr>' --prompt '<text>'` (or `--prompt-file`); their prompt runs `todo.py schedule ran <project> <name>` first.
-  After a restart, re-arm from `schedule list` and `plan`'s `[SCHEDULE STALE]` lines only your session's own rows and
-  ones the operator asked for; any other row, or a `[SCHEDULE CHANGED]` one, goes to the operator (`todo.py ask`)
+  After a restart, re-arm only your session's own rows and ones the operator asked for, from `schedule list` and
+  `plan`'s `[SCHEDULE STALE]` lines; any other row, or a `[SCHEDULE CHANGED]` one, goes to the operator (`todo.py ask`)
   before any CronCreate.
 
 ## The list is the plan
