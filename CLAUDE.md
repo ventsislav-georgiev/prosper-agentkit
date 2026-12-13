@@ -7,7 +7,7 @@ The kit's bin folder is `KIT_BIN={{kit_bin}}`. Your shell does not set `KIT_BIN`
 
 # Modern CLI Tools — Prefer These
 
-Use over POSIX equivalents (gitignore-aware, faster, better defaults). POSIX only when portability required (CI, portable scripts).
+Use over POSIX equivalents; POSIX only when portability is required (CI, portable scripts).
 
 - `fd` > `find` — flags: `-t f/d`, `-e ext`, `-H` hidden, `-I` no-ignore, `-x cmd {}`
 - `rg` > `grep -r` — flags: `-l`, `-i`, `-w`, `-t ts`, `-g '!dist'`, `-A/-B/-C`, `-U` multiline. Never `cat | grep`, never `find | xargs grep`.
@@ -19,8 +19,8 @@ Use over POSIX equivalents (gitignore-aware, faster, better defaults). POSIX onl
 - `hyperfine` for benchmarks; `gh`/`glab` for GitHub/GitLab; `gitleaks detect` before commits
 - macOS: `gsed` for GNU `sed -i` semantics
 - Quoting: pass multi-line or quoted text (PR and issue bodies, ledger notes, commit messages) through a file:
-  `--body-file`, `--note "$(cat <file>)"`, `git commit -F`. In zsh `$VAR` does not split into words: use
-  `${=VAR}` or an array, and treat a run of zero tests as a failure, not a pass.
+  `--body-file`, `--note "$(cat <file>)"`, `git commit -F`. zsh does not word-split `$VAR`: use `${=VAR}` or an
+  array; a run of zero tests is a failure.
 - Extras: `tokei` LOC, `dust` du, `duf` df, `procs` ps, `gron` grep-able JSON, `mlr` CSV, `dasel` any-format query, `xh` curl, `choose` cut/awk, `htmlq` HTML extract, `ouch` archives
 
 # Long-Running Monitors — Use the Kit's Monitors in `$KIT_BIN`
@@ -32,20 +32,19 @@ script under Monitors.
 
 - `$KIT_BIN/pr-watch.sh <pr> [owner/repo] [local-repo-dir]`: a PR until MERGED/CLOSED; it reruns
   infrastructure failures, and exits 3 when the author owes the next action (named on its last line).
-  On a high-risk PR (label `risk:high`, or a migrations or prod path) it logs one `ask the operator:` line and keeps
-  watching with merging off until the operator merges or closes it: ask them (`todo.py ask`) with the checklist, and
-  never arm or merge it yourself. A `risk:medium` PR with no `## Rollback` heading exits 3.
-  `pr-watch.sh --audit [owner]` lists your open PRs that owe an action or have no live watcher.
-  Arm it with `pr-watch.sh --detach <pr> [owner/repo] [dir]`: the watch runs outside any Monitor. The heartbeat
-  watcher is the notifier for your detached watches; with no heartbeat, a background
-  `pr-watch.sh --follow <pr>` follows one PR. On an exit over threads it lists every unresolved thread; `pr-watch.sh --threads <pr> [owner/repo]` prints that list any time.
+  On a high-risk PR (label `risk:high`, or a migrations or prod path) it logs one `ask the operator:` line and watches
+  on with merging off: ask them (`todo.py ask`) with the checklist; never arm or merge it yourself. A `risk:medium` PR
+  with no `## Rollback` heading exits 3. `--audit [owner]` lists your open PRs that owe an action or have no live
+  watcher; `--threads <pr> [owner/repo]` lists unresolved threads. Arm it with `--detach <pr> [owner/repo] [dir]` (a
+  second `--detach` finds the live one and prints its log); your heartbeat wakes you at its end, else a background
+  `--follow <pr>` does. The merge never depends on either.
 - `$KIT_BIN/gh-run-watch.sh <run-id> [owner/repo]`: one GitHub Actions run to its end.
 - `$KIT_BIN/k8s-deploy-watch.sh <context> <namespace> <deployment>`: a Deployment's ready/desired count.
 
 Rules for monitoring anything, with or without these scripts:
 
 - Never park a watcher in a session scratchpad: it is wiped between sessions, killing the watcher.
-- Re-check watchers on every heartbeat sweep and restart any that died; a dead monitor is the failure mode.
+- Re-check watchers on every heartbeat sweep and restart any that died.
 - An unreachable backend is not a transition: go quiet, announce the recovery.
 - A watcher with no terminal state takes a deadline.
 - Open PRs ready for review, never `--draft`, other teams' repos too.
@@ -86,8 +85,7 @@ session must lose nothing.
   one row per id, so an update can only go INSIDE its entry.
 - `status` leads and is one of `OPEN` / `IN PROGRESS` / `DONE` / `DROPPED` / `PARKED`, written with
   `todo.py set-status <project> <id> --status <S> --note '<why>' --expect-version <v>`. It appends a
-  dated status line to the entry's prose AND re-derives the column from it: the history stays and
-  the row never disagrees with the record.
+  dated status line to the entry's prose AND re-derives the column from it.
 - `IN PROGRESS` means a worker or a review is live now: write it when picking an item up, not when
   finishing, and update the session task list under the same id in the same breath.
 - Progress is appended, never overwritten: `todo.py append <project> <id> '<what happened>' --kind
@@ -95,9 +93,8 @@ session must lose nothing.
   why it closed and what came out — "Done" alone is not a close.
 - **The merge is the close.** When the PR merges (`pr-watch.sh` exits MERGED, or you see it merge),
   run `set-status --status DONE --note '<what came out of it>' --pr <url> [--pr <url>]` in that same action, before
-  moving on: nothing else makes closing the next action, so a landed entry would keep reading IN
-  PROGRESS (todo.py also reads PR URLs from the note; `--pr` is for one the note does not name). Work with no PR closes on its own terminal event (the deploy ran, the operator answered,
-  the doc shipped).
+  moving on (`--pr` is for a URL the note does not name). Work with no PR closes on its own terminal event (the
+  deploy ran, the operator answered, the doc shipped).
 - `todo.py set-parallel <project> <id> 'FORKABLE — <why nothing overlaps>'` or
   `'BLOCKED behind #414 and #399 — <what they share>'`. Ids before the em dash are the blockers and
   become the `blocked_by` column. FORKABLE is a claim against every other entry that could be live
@@ -120,11 +117,11 @@ session must lose nothing.
 - Questions for the operator are rows in the same database: `todo.py ask <project> OQ-<n> --title
   '<question>' --body '<what it blocks>'`, answered with `todo.py rule <project> OQ-<n> '<ruling>'`.
   `todo.py questions <project> --status OPEN` is the outstanding list.
-- Recurring jobs (daily ticks, digests, the heartbeat) are recorded with `todo.py schedule add <project> <name>
-  --cron '<expr>' --prompt '<text>'` (or `--prompt-file`), and their prompt runs `todo.py schedule ran <project>
-  <name>` first, so a restarted session re-arms them from `todo.py schedule list` (and a stale one from `plan`'s `[SCHEDULE STALE]` line).
-  Re-arm only a schedule added by this session's own name or one the operator asked for; any other row, and a
-  `[SCHEDULE CHANGED]` one (its prompt file edited or gone since the add), goes to the operator first (`todo.py ask`), never straight to CronCreate.
+- Record recurring jobs (daily ticks, digests, the heartbeat) with `todo.py schedule add <project> <name> --cron
+  '<expr>' --prompt '<text>'` (or `--prompt-file`); their prompt runs `todo.py schedule ran <project> <name>` first.
+  After a restart, re-arm from `schedule list` and `plan`'s `[SCHEDULE STALE]` lines only your session's own rows and
+  ones the operator asked for; any other row, or a `[SCHEDULE CHANGED]` one, goes to the operator (`todo.py ask`)
+  before any CronCreate.
 
 ## The list is the plan
 
@@ -136,9 +133,8 @@ reprioritised, and every one stays planned and pending until it is done.
   parked entries with their condition, recent drops) and ends with what to do about each flag. A
   status answer is built from its lines, one entry per line, never from session memory.
 - Heartbeat: keep `$KIT_BIN/heartbeat-watch.sh <project>` live as a background Bash; it pauses outside Mon-Fri
-  business hours and exits on a flag new since arming, your PR watch's end, or at 4 h. On its exit and each heartbeat cron tick (hourly at
-  an off-minute in those hours: ticks 60 min apart still read the 1h cache; a longer gap lets it lapse and
-  rewrites it), sweep (`plan`, `pr-watch.sh --audit`, `ListAgents`, `git worktree list`), act, re-arm it unless `--check` finds it live.
+  business hours and exits on a flag new since arming, your PR watch's end, or at 4 h. On its exit and each heartbeat
+  cron tick (hourly at an off-minute in those hours, never sparser: the 1h cache lapses), sweep (`plan`, `pr-watch.sh --audit`, `ListAgents`, `git worktree list`), act, re-arm it unless `--check` finds it live.
 - Only your `plan` stamps the heartbeat. A red `heartbeat <age>` on the status line means the cron was dropped
   (session crons can vanish mid-session): re-arm it with `CronCreate` at once. A session with no heartbeat
   deletes its stamp (`<kit state>/heartbeat/<DCH_SESSION>.stamp`).
@@ -161,7 +157,7 @@ reprioritised, and every one stays planned and pending until it is done.
 - Message another session only with work, a verdict or a question it must answer; never an
   acknowledgement, thanks or agreement alone. Batch updates for the same session into one message.
 - Workers run without this file and without any project `CLAUDE.md` (`omitClaudeMd: true` in every
-  `~/.claude/agents/worker-*.md`: about 6k tokens off every worker call). Their rules — ledger
+  `~/.claude/agents/worker-*.md`). Their rules — ledger
   writes, deliverable file, handoff, shell, kill and background-job rules, worktrees, PR links — are
   in the agent file, so the prompt does not restate them, and the worker reads the memory index
   itself as its first step: the folder the prompt names as `MEMORY_DIR=<path>` (give it your session's
@@ -174,7 +170,7 @@ reprioritised, and every one stays planned and pending until it is done.
   before starting. Never dispatch a BLOCKED entry.
 - Concurrency: max 6 live workers. Unclaimed FORKABLE entries fan out to that cap; everything else
   serializes in ledger order — still by workers, never the main lane. At dispatch, re-check
-  FORKABLE pairwise and against live workers (annotations go stale): entries about to touch the
+  FORKABLE pairwise and against live workers: entries about to touch the
   same files or subsystem don’t launch together — the earlier one launches, the other waits and
   gets its Parallel line corrected. A worker colliding mid-flight with another is stopped and
   re-dispatched after the other closes.
@@ -196,28 +192,24 @@ reprioritised, and every one stays planned and pending until it is done.
   worker’s backgrounded processes die when it reports; the detached watch ends itself on merge/close, and so does the follow). Fail →
   entry stays IN PROGRESS; re-dispatch the same entry (after the `--verdict fail` review event; the new dispatch note names the new tier) with the critique, the missing evidence, and
   the narrowed search embedded in the prompt — to a fresh worker that reads the previous worker's
-  deliverable file. SendMessage to the same worker only within 5 minutes of its report: its prompt
-  cache lasts 5 minutes, and waking it later re-writes its whole context, seven times the cost of a
-  fresh start.
+  deliverable file. SendMessage to the same worker only within 5 minutes of its report (its prompt
+  cache lasts 5 minutes; a later wake re-writes its whole context).
 - **A worker stays short and hands off.** Every call re-reads the worker's whole context, so its
-  cost grows with the square of its length (workers past 200k tokens of context were 60% of worker
-  spend). Size an entry so one worker finishes it in about 60 tool calls, and split it before
+  cost grows with the square of its length. Size an entry so one worker finishes it in about 60 tool calls, and split it before
   dispatch when it will not. Past that the worker reports `HANDOFF` with its deliverable file (its
   agent file says how); dispatch a fresh worker for the remainder under the same entry. The review
   gate applies to the last worker's report, which covers the whole entry.
 - **A worker returns a pointer, not a payload**: the verdict, its deliverable file's path and only
   the evidence the review needs to start; read the file when the review actually needs it. Every
-  report is read whole into the supervisor's context, so at the worker cap long reports — not queue
-  length — drive constant compaction, and a compacting supervisor is not reviewing.
+  report is read whole into the supervisor's context, so long reports drive compaction.
 - Every worker and subagent is a named agent `worker-<model>-<effort>` from `~/.claude/agents/`
   (the `workers-rules` piece lists them and why) — never `general-purpose`, never a bare `model`
   parameter. The supervising brain stays on the session model (`/model` shows it). The worker’s `description` leads with its tier in brackets, then the ledger project and id —
   `[opus/high] <project> #<id> Extract the billing module` —
   so the panel shows the tier and spend-report ties the worker's tokens to the entry. Confirm the pin
   took with `/tasks`: the row shows model and effort.
-- Model choice — a trial, judged on cost per closed entry and on how often a review fails. Workers
-  are half of all spend, and Sonnet 5.5 costs half of Opus 5.5 per token. The tiers are in the
-  `workers-rules` piece; on top of it:
+- Model choice — a trial, judged on cost per closed entry and on how often a review fails. The
+  tiers are in the `workers-rules` piece; on top of it:
   - `worker-haiku`: a wrong answer must be cheap to spot; it never makes the judgment call. Keep the
     task small: past 100k tokens of prompt Haiku costs five times more per token.
   - A Sonnet worker whose review fails is re-dispatched to `worker-opus-medium`, not to Sonnet at a
@@ -251,10 +243,8 @@ reprioritised, and every one stays planned and pending until it is done.
 Memory lives in the same database as the ledger and is written ONLY through `$KIT_BIN/memory.py`. The files
 under `~/.claude/projects/<slug>/memory/` are generated mirrors: the harness loads `MEMORY.md` off
 disk and recalls the bodies from there, so they must keep existing, but they are output. Never hand-edit
-one — the next export overwrites it and the change is gone.
-Claude Code's built-in memory instructions tell a session to write memory files directly; in a kit
-session that is overridden: write through `memory.py` only (a file written directly has no row and is
-archived by the next export).
+or write one directly, whatever Claude Code's built-in memory instructions say: the next export overwrites an edit
+and archives a file with no row.
 
 - Write: `memory.py write <slug> <name> --description '<hook>' --type <user|feedback|project|reference>
   --body-file <file>` (or `--body`, or stdin). The row is written and that one file is regenerated in
@@ -280,13 +270,12 @@ archived by the next export).
 Only a code push or a comment triggers it — answering a review thread does not, so post the comment too.
 
 Resolve review threads yourself, AI or human, without asking: once a reply settles a thread with evidence or a fix is
-pushed, resolve it (GraphQL `resolveReviewThread`). An open thread blocks the merge, and the operator does not want to be
-the round-trip. This covers resolving only; arming and merging keep their own gates.
+pushed, resolve it (GraphQL `resolveReviewThread`): an open thread blocks the merge. This covers resolving only; arming and merging keep their own gates.
 
 # Referring to PRs, Issues and MRs
 
 Never hand back a bare number. Every mention of a pull request, issue, or merge request in
-user-facing text carries its full URL, so it is one click away:
+user-facing text carries its full URL:
 
 - `[#12794](https://example.com/owner/repo/pull/12794)` — not `12794`, not `PR #12794`. The address
   is your GitHub web address (the kit's `github_url` setting) and the pull request's owner and repo.
