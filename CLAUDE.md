@@ -26,12 +26,12 @@ Use over POSIX equivalents (gitignore-aware, faster, better defaults). POSIX onl
 # Long-Running Monitors — Use the Kit's Monitors in `$KIT_BIN`
 
 Watching a PR, a rollout, or any slow external thing: launch one of these as a background shell
-instead of a fresh poll loop or repeated status checks. They print only state transitions —
-silence means nothing changed — and exit 0 on a terminal state. The Monitors section of the kit's
-REFERENCE.md lists every script.
+instead of a fresh poll loop or repeated status checks. They print only state transitions
+(silence means nothing changed) and exit 0 on a terminal state. The kit's REFERENCE.md lists every
+script under Monitors.
 
 - `$KIT_BIN/pr-watch.sh <pr> [owner/repo] [local-repo-dir]`: a PR until MERGED/CLOSED; it reruns
-  infrastructure failures itself, and exits 3 when the author owes the next action (named on its last line).
+  infrastructure failures, and exits 3 when the author owes the next action (named on its last line).
   On a high-risk PR (label `risk:high`, or a migrations or prod path) it logs one `ask the operator:` line and keeps
   watching with merging off until the operator merges or closes it: ask them (`todo.py ask`) with the checklist, and
   never arm or merge it yourself. A `risk:medium` PR with no `## Rollback` heading exits 3.
@@ -44,15 +44,16 @@ REFERENCE.md lists every script.
 
 Rules for monitoring anything, with or without these scripts:
 
-- Never park a watcher in a session scratchpad — it is wiped between sessions and the watcher dies with it.
+- Never park a watcher in a session scratchpad: it is wiped between sessions, killing the watcher.
 - Re-check watchers on every heartbeat sweep and restart any that died; a dead monitor is the failure mode.
 - An unreachable backend is not a transition: go quiet, announce the recovery.
-- Open PRs ready for review, never `--draft`, other teams' repos included.
+- A watcher with no terminal state takes a deadline.
+- Open PRs ready for review, never `--draft`, other teams' repos too.
 - Every open PR you authored has a live `pr-watch.sh --detach` watch: re-arm them and run `pr-watch.sh --audit` after a restart or compaction.
 - Resolve review findings yourself: fix, or decline with evidence, then resolve the thread. Never park a PR on an
   operator question while it has open threads.
 - A `pr-watch.sh` exit 3 is the next action, not a note. Never cut a watcher's output with `tail -n`: a Monitor on `tail -n +1 -F <log>` shows every line.
-- Extend these scripts rather than writing one-off loops; a new kind of subject earns a new script next to them, documented in the kit's REFERENCE.md.
+- Extend these scripts rather than writing one-off loops; a new kind of subject earns a new script beside them, documented in REFERENCE.md.
 
 # Todos — Session List + the Ledger Database
 

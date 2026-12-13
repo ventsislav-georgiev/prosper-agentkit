@@ -396,7 +396,17 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
 - `k8s-deploy-watch.sh <kube-context> <namespace> <deployment>`: a Deployment's ready count, image and pods (name and
   12 characters of the image digest). It refuses to start (exit 2) when the Deployment does not exist, stays quiet
   while the cluster is unreachable and says when it is back, and reports a Deployment deleted mid-watch.
-  `K8S_DEPLOY_WATCH_INTERVAL` sets the poll interval in seconds (default 300).
+  `K8S_DEPLOY_WATCH_INTERVAL` sets the poll interval in seconds (default 300). It exits 0 with one `settled:` line
+  once the rollout has settled: the controller has observed the current spec (observedGeneration is at least the
+  generation, so a status left from the previous rollout never counts), ready, updated and desired replicas are equal
+  and every pod runs one imageID, none pending. A pod's imageID is that of the container named like the spec's first
+  container, so an injected sidecar listed first cannot hide old app pods. A Deployment scaled to zero settles once
+  observed with no pods left. Exit 0 needs a rollout seen: the settle follows a read that was not settled, or comes at
+  a generation above the one read at arm time. A watch armed before the apply first reads the previous rollout,
+  already settled: that exits 5 with one `already settled at arm:` line (the image and generation; if that is the new
+  image the deploy is done, otherwise re-arm after the apply). `K8S_DEPLOY_WATCH_UNTIL` is its deadline in seconds of
+  polling (default 14400, 4 h; 0 turns it off), outages included: there it exits 4 with one `deadline:` line naming the
+  deadline and how to re-arm. Exits 64 on a usage error.
 - `heartbeat-watch.sh <project> [owner]`: the heartbeat's wake-on-change, a shell loop with no model. Run it as a
   background command: its exit re-invokes the session. Every `HEARTBEAT_WATCH_INTERVAL` (default 300 s) it runs
   `todo.py plan <project> --no-stamp`, and at most every `HEARTBEAT_WATCH_AUDIT_EVERY` (default `15m`) `pr-watch.sh
