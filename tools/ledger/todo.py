@@ -400,8 +400,10 @@ def stamp_heartbeat(env=os.environ):
 def cmd_plan(args):
     """Everything not closed, one line each, in work order: what a status answer is built from.
     Flags: IDLE (IN PROGRESS, no write for --idle-days), UNBLOCKED (every blocker is closed),
-    and each PARKED entry carries its park line, so a condition that has passed is readable."""
-    stamp_heartbeat()
+    and each PARKED entry carries its park line, so a condition that has passed is readable.
+    --no-stamp (heartbeat-watch.sh's sweep) leaves the stamp alone: only a model's own plan proves the session ran."""
+    if not args.no_stamp:
+        stamp_heartbeat()
     db = connect()
     name = resolve(db, args.project)
     closed = {r["entry_id"] for r in db.execute(
@@ -1518,6 +1520,7 @@ def parser():
     q.add_argument("project")
     q.add_argument("--idle-days", type=int, default=2)
     q.add_argument("--removed-days", type=int, default=14)
+    q.add_argument("--no-stamp", action="store_true", help="leave the heartbeat stamp alone (a watcher's sweep)")
     q.set_defaults(func=cmd_plan)
 
     q = sub.add_parser("get")

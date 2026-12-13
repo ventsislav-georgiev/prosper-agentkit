@@ -36,26 +36,22 @@ REFERENCE.md lists every script.
   watching with merging off until the operator merges or closes it: ask them (`todo.py ask`) with the checklist, and
   never arm or merge it yourself. A `risk:medium` PR with no `## Rollback` heading exits 3.
   `pr-watch.sh --audit [owner]` lists your open PRs that owe an action or have no live watcher.
-  Arm it with `pr-watch.sh --detach <pr> [owner/repo] [dir]`: the watch runs outside any Monitor (whose 30-minute cap
-  once stalled a green PR for hours) and prints its log path; then run `pr-watch.sh --follow <pr> [owner/repo]` as a
-  background Bash: one notification when the watch ends, with its exit code, and no cap. A Monitor on
-  `tail -n +1 -F <log>` is for wanting every line live. The merge never depends on either. On an exit over threads it
-  lists every unresolved thread; `pr-watch.sh --threads <pr> [owner/repo]` prints that list any time.
+  Arm it with `pr-watch.sh --detach <pr> [owner/repo] [dir]`: the watch runs outside any Monitor and prints its
+  log path; then run `pr-watch.sh --follow <pr> [owner/repo]` as a background Bash: one notification when the watch
+  ends, with its exit code, and no cap. On an exit over threads it lists every unresolved thread; `pr-watch.sh --threads <pr> [owner/repo]` prints that list any time.
 - `$KIT_BIN/gh-run-watch.sh <run-id> [owner/repo]`: one GitHub Actions run to its end.
 - `$KIT_BIN/k8s-deploy-watch.sh <context> <namespace> <deployment>`: a Deployment's ready/desired count.
 
 Rules for monitoring anything, with or without these scripts:
 
 - Never park a watcher in a session scratchpad — it is wiped between sessions and the watcher dies with it.
-- Re-check watchers are alive every ~5 minutes and restart any that died; a dead monitor is the failure mode.
+- Re-check watchers on every heartbeat sweep and restart any that died; a dead monitor is the failure mode.
 - An unreachable backend is not a transition: go quiet, announce the recovery.
 - Open PRs ready for review, never `--draft`, other teams' repos included.
-- Every open PR you authored has a live `pr-watch.sh --detach` watch (a second `--detach` finds the live one and
-  prints its log): re-arm them after a restart or compaction, and run
-  `pr-watch.sh --audit` on every heartbeat tick and after a restart.
+- Every open PR you authored has a live `pr-watch.sh --detach` watch: re-arm them and run `pr-watch.sh --audit` after a restart or compaction.
 - Resolve review findings yourself: fix, or decline with evidence, then resolve the thread. Never park a PR on an
   operator question while it has open threads.
-- A `pr-watch.sh` exit 3 is the next action, not a note. Never cut a watcher's output with `tail -n`: a Monitor shows every line (`tail -n +1 -F <log>` shows them all).
+- A `pr-watch.sh` exit 3 is the next action, not a note. Never cut a watcher's output with `tail -n`: a Monitor on `tail -n +1 -F <log>` shows every line.
 - Extend these scripts rather than writing one-off loops; a new kind of subject earns a new script next to them, documented in the kit's REFERENCE.md.
 
 # Todos — Session List + the Ledger Database
@@ -134,15 +130,17 @@ session must lose nothing.
 Nothing is removed from the list without discussing it with the user: entries are only added and
 reprioritised, and every one stays planned and pending until it is done.
 
-- Sweep with `todo.py plan <project>` at session start, on every heartbeat tick and before any
-  status answer. It prints every entry that is not closed, in work order, flags what has gone quiet
-  (`[IDLE]`, `[UNBLOCKED]`, parked entries with their condition, recent drops) and ends with what to
-  do about each flag. Act on the flags in that tick. A status answer is built from its lines, one
-  entry per line, never from memory of the session.
-- Each `plan` also stamps the session's heartbeat. A red `heartbeat <age>` on the status line means the
-  heartbeat cron was dropped (session-only cron jobs can vanish inside a running session): re-arm it
-  with `CronCreate` at once. A session that keeps no heartbeat deletes its stamp file instead
-  (`<kit state>/heartbeat/<DCH_SESSION>.stamp`).
+- Sweep with `todo.py plan <project>` at session start, on every heartbeat and before any status
+  answer. It lists open entries in work order, flags what went quiet (`[IDLE]`, `[UNBLOCKED]`,
+  parked entries with their condition, recent drops) and ends with what to do about each flag. A
+  status answer is built from its lines, one entry per line, never from session memory.
+- Heartbeat: keep `$KIT_BIN/heartbeat-watch.sh <project>` live as a background Bash; it pauses outside Mon-Fri
+  business hours and exits on a flag new since arming, or at 4 h. On its exit and each heartbeat cron tick (hourly at
+  an off-minute in those hours: ticks 60 min apart still read the 1h cache; a longer gap lets it lapse and
+  rewrites it), sweep (`plan`, `pr-watch.sh --audit`, `ListAgents`, `git worktree list`), act, re-arm it unless `--check` finds it live.
+- Only your `plan` stamps the heartbeat. A red `heartbeat <age>` on the status line means the cron was dropped
+  (session crons can vanish mid-session): re-arm it with `CronCreate` at once. A session with no heartbeat
+  deletes its stamp (`<kit state>/heartbeat/<DCH_SESSION>.stamp`).
 - `DROPPED` needs the operator's own words: `set-status --status DROPPED --operator '<quote>'`; the
   tool refuses without them, and folding an entry into another is a drop of the first. Parking is
   the agent's call, with the un-park condition in the note; the sweep reopens it when that passes.
@@ -242,9 +240,8 @@ reprioritised, and every one stays planned and pending until it is done.
     one with `git -C <wt>`, absolute paths, or a subshell `( cd <wt> && … )`, and remove it from
     outside. If a removed worktree's folder comes back, the session was still inside it; leave that
     folder and tell the operator.
-  - On every heartbeat tick, run `ListAgents` and `git worktree list`. Stop any completed worker that
-    is still listed, and remove any worktree of yours that no live entry owns. The agent panel and the
-    shared disk are both finite.
+  - On every heartbeat sweep, stop any completed worker `ListAgents` still lists, and remove any worktree
+    of yours that no live entry owns: the agent panel and disk are finite.
   - This applies to every session, supervisor or QA alike: a session stops its own idle subagents and
     removes its own worktrees. It never touches another session's.
 

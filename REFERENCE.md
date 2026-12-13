@@ -63,7 +63,7 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   ledgers (entries, status lines, rounds, operator questions) in one SQLite database; every write takes
   `--expect-version` and refuses a stale one with exit 3, and needs a writer name (`--actor` or `LEDGER_ACTOR`).
   `todo.py plan <project>` also writes the heartbeat stamp `heartbeat/<DCH_SESSION>.stamp` in the kit's state folder
-  (the time, mtime = last plan; nothing without `DCH_SESSION`, for a name outside `[0-9A-Za-z._-]{1,64}`, or when the
+  (the time, mtime = last plan; nothing with `--no-stamp`, which `heartbeat-watch.sh` uses, without `DCH_SESSION`, for a name outside `[0-9A-Za-z._-]{1,64}`, or when the
   write fails), which `dch-bridge` reads. After every committed write to the questions table (`ask`, `rule`,
   `import-questions`, the schema migration) it also touches `<database file>.questions.stamp` (created if absent, mtime = last
   question change, failures ignored), so a watcher can wait on question changes only.
@@ -379,6 +379,26 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   12 characters of the image digest). It refuses to start (exit 2) when the Deployment does not exist, stays quiet
   while the cluster is unreachable and says when it is back, and reports a Deployment deleted mid-watch.
   `K8S_DEPLOY_WATCH_INTERVAL` sets the poll interval in seconds (default 300).
+- `heartbeat-watch.sh <project> [owner]`: the heartbeat's wake-on-change, a shell loop with no model. Run it as a
+  background command: its exit re-invokes the session. Every `HEARTBEAT_WATCH_INTERVAL` (default 300 s) it runs
+  `todo.py plan <project> --no-stamp`, and at most every `HEARTBEAT_WATCH_AUDIT_EVERY` (default `15m`) `pr-watch.sh
+  --audit [owner]`, and keeps only the actionable flags: entry id with `[IDLE]` or `[UNBLOCKED]`, entry id with
+  `OPEN` when the entry waits on nothing (new work, a re-opened or un-parked entry), schedule name with
+  `[SCHEDULE STALE]` or `[SCHEDULE CHANGED]`, pull request URL with each audit reason. Ages, times and thread counts
+  are not part of it, so an aging flag is no change, and neither is a flag that was there when it was armed. It exits
+  0 printing the lines that carry a new flag, each line once (a head line, the plan or audit lines, then `act on them,
+  sweep, then re-arm`), or 0 after `HEARTBEAT_WATCH_UNTIL` (default `4h`; durations take `s`, `m` or `h`) of
+  in-window time with one `deadline:` line that counts the failed sweeps. It runs in business hours only: outside
+  `HEARTBEAT_WATCH_DAYS` (default `1-5`, Monday to Friday) and `HEARTBEAT_WATCH_HOURS` (default `8-19`, local, the
+  end hour not included; the status line's window) it pauses with no sweep, no exit and the deadline stopped, and
+  sweeps when the window opens, so a flag raised overnight wakes the session in the morning. A failed plan or audit (database locked, `gh` down) is not a change: it stays quiet,
+  and an audit that failed at arm time takes the first one that works as its baseline. It never stamps the
+  heartbeat, so the status line still goes red when the model has not run. A first plan that fails refuses to arm
+  (exit 2, with the error). One watcher per session (`DCH_SESSION`) and project, recorded in
+  `heartbeat-watch/<session>.<project>.pid` in the kit's state folder: a second start prints `already watched (pid
+  N); following it`, waits for that watcher to end and prints its result with its exit code (exit 1 when it ended
+  with none), so re-arming never stacks watchers. `heartbeat-watch.sh --check <project>` exits 0 when one is live,
+  1 when none is. It finds `todo.py` and `pr-watch.sh` in `KIT_BIN`, else next to itself in the kit.
 
 ## Requirements
 
@@ -432,7 +452,7 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
 - Run your own script before or after any hook or tool: put an executable file named `<name>.pre` or `<name>.post` in
   `~/.config/prosper-agentkit/hooks/`. `<name>` is the piece id for a hook or the status line (`killguard-hook`,
   `removeguard-hook`, `cdguard-hook`, `prodguard-hook`, `compactguard-hook`, `worker-rules-hook`, `prs-hook`, `dch-bridge`) and the command name for a tool (`safekill`,
-  `saferm`, `gcloud`, `aws`, `kubectl`, `terraform`, `tofu`, `todo.py`, `memory.py`, `pr-watch.sh`, `gh-run-watch.sh`, `k8s-deploy-watch.sh`, `slack-say.py`, `ctxprobe.sh`, `usage-audit.py`, `spend-report.py`, `autologin`,
+  `saferm`, `gcloud`, `aws`, `kubectl`, `terraform`, `tofu`, `todo.py`, `memory.py`, `pr-watch.sh`, `gh-run-watch.sh`, `k8s-deploy-watch.sh`, `heartbeat-watch.sh`, `slack-say.py`, `ctxprobe.sh`, `usage-audit.py`, `spend-report.py`, `autologin`,
   `autologin-launchagent`). A `.pre`
   that exits non-zero stops the run (exit 2 blocks the tool call for a hook); a `.post` sees
   `KIT_STATUS` and cannot change the output. Prosper runs only a regular file you own that is not group- or

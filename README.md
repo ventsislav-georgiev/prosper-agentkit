@@ -119,15 +119,20 @@ checks the supervisor's work before it ships.
 
 #### Heartbeat
 
-The kit says what a heartbeat does, not how often:
+A heartbeat sweep:
 
 - run `todo.py plan` and act on what it flags (it also stamps the heartbeat: the status line shows a red
   `heartbeat <age>` when the stamp goes stale in business hours, the sign that the cron was dropped);
-- run `ListAgents` and `git worktree list`, then stop finished workers and remove leftover worktrees.
+- run `pr-watch.sh --audit`, `ListAgents` and `git worktree list`, then stop finished workers and remove leftover
+  worktrees.
 
-- **When:** in Claude Code's self-paced `/loop`, each tick schedules the next; every 20 to 30 minutes works well.
-- **Fallback only:** a worker's report, a monitor exiting or a message from another session wakes the supervisor
-  sooner. The timer catches whatever went quiet.
+- **On change:** `heartbeat-watch.sh <project>` runs in the background without the model, checks the ledger every
+  5 minutes and your open PRs every 15, and exits (waking the session) only when a new flag or new open work appears,
+  or after 4 business hours. Outside Mon-Fri business hours it pauses.
+  The session sweeps and re-arms it, so a change is seen within minutes without the model polling for it.
+- **Safety tick:** an hourly cron in business hours sweeps and re-arms a watcher that died. Ticks 60 minutes apart
+  still read the 1-hour prompt cache; a longer interval lets it lapse, and each tick then rewrites it.
+- A worker's report, a monitor exiting or a message from another session wakes the supervisor sooner.
 
 #### Monitors
 
@@ -139,6 +144,7 @@ nothing changed) and exits on an end state.
 | `pr-watch.sh` | a pull request until it merges or closes; reruns infrastructure failures and merges once approved and green |
 | `gh-run-watch.sh` | one GitHub Actions run to its end |
 | `k8s-deploy-watch.sh` | a Deployment's ready count |
+| `heartbeat-watch.sh` | the ledger and your open PRs, without the model, until a new flag appears (the heartbeat's wake) |
 
 The session checks its watchers are alive about every 5 minutes.
 
@@ -270,7 +276,7 @@ Everything reads only.
 | `dch-bridge` | a one-line status line (model, effort, open PRs, questions, schedules) that pushes the session's pull requests to dch |
 | `ledger.stats` command | Ledger Stats, a Prosper window over `todo.py stats --json`: KPI tiles, a trends chart, per-tier and per-project tables (needs System Access for the kit and `ledger-tools` on) |
 | `prs-hook` | feeds pull requests from `gh pr create` to `dch-bridge` |
-| `monitors-tools` | `pr-watch.sh`, `gh-run-watch.sh` and `k8s-deploy-watch.sh` |
+| `monitors-tools` | `pr-watch.sh`, `gh-run-watch.sh`, `k8s-deploy-watch.sh` and `heartbeat-watch.sh` |
 | `killguard-tools`, `-hook`, `-rules` | `safekill`, a hook denying `pkill` and `killall`, and the matching rules |
 | `removeguard-tools`, `-hook`, `-rules` | `saferm`, a hook denying unsafe recursive deletes, and the matching rules |
 | `prodguard-tools`, `-hook`, `-rules` | guarded cloud CLIs, a hook denying the ways around them, and the matching rules |

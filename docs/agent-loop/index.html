@@ -146,7 +146,7 @@
         <g class="chip"><rect x="480" y="29" width="34" height="18" rx="9"/><text x="497" y="42" text-anchor="middle">kit</text></g>
         <text class="t" x="318" y="70">Supervisor <tspan font-size="13" font-weight="500" fill="#8b98a8">opus high</tspan></text>
         <text class="s" x="318" y="93">hands out tasks · reviews</text>
-        <text class="s sweep" x="318" y="114">↻ sweep every 30 min</text>
+        <text class="s sweep" x="318" y="114">↻ sweep on change</text>
       </g>
       <g class="node" data-p="4" style="--c: var(--c-work)">
         <rect rx="14" x="300" y="250" width="224" height="84"/>
@@ -291,7 +291,7 @@ const P = [
     big: ['exit 77', 'a production write waits for me'],
     show: '<b>guard table</b> in the kit’s README', c: 'var(--c-guard)', next: 'That’s the code. But some things nobody asks for: they have to be watched.' },
   { n: '7 · Sessions that watch on their own', t: 'Heartbeat',
-    say: ['<b>Every supervisor sweeps about every 30 min</b>: ledger, workers, PRs.',
+    say: ['<b>Every supervisor sweeps when something changes</b> (a shell watcher wakes it) and at least hourly: ledger, workers, PRs.',
           'Some sessions have <b>their own tick</b> and watch what we usually watch ourselves:',
           '- <code>perf-1</code> <i>every 2 h</i>: metrics vs a week earlier, slow SQL queries, indexes.',
           '- <code>sec-1</code> <i>every 2 h</i>: one security area per tick.',
