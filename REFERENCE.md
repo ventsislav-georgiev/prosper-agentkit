@@ -441,9 +441,13 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   `<n>.log.1` is never read. It exits 0 when a followed log gets its end line, printing that log's last
   `PR_WATCH_FOLLOW_TAIL` (default 150) lines and `exit N`, each line prefixed `<owner/repo>#<n>: `, or when a
   followed watch's pid is gone (or is no longer a `pr-watch.sh`) with no end line: `<owner/repo>#<n>: watch gone,
-  re-arm`. Only the session's oldest live watcher (by the age of its `heartbeat-watch/<session>.<project>.pid`; a tie
-  goes to the first by name) follows the logs, so a session watching two projects is woken once per end; when that
-  watcher exits, the next one takes the logs over on its next sweep, as an arm would. A log that had ended, or whose
+  re-arm`. Only the session's oldest live watcher (by the age of its `heartbeat-watch/<session>.<project>.pid`, which
+  has 1 s resolution; a tie goes to the lower pid) follows the logs, so a session watching two projects is woken once
+  per end. Every sweep checks this again: of two watchers armed in the same second that both took the logs (neither
+  saw the other's pid file yet), the loser stops following on its next sweep; when the follower exits, the next one
+  takes the logs over on its next sweep, as an arm would; and a follower that finds `<session>.exited` written since
+  its previous sweep (the other one reported an end and exited) takes the logs over afresh, so that end is not
+  reported twice. A log that had ended, or whose
   watch was gone, when a watcher took the logs is not new, unless that happened after the session's previous log
   follower finished: on finishing, it writes the logs it still followed to `heartbeat-watch/<session>.exited` (its
   mtime is the finish time), and the next follower reports, on its first sweep, an ended or gone log listed there or
@@ -453,6 +457,9 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   sweep (a claimed watch was live, so its earlier lines hold no end line); a watch re-claimed by another session is no
   longer followed. Like the other checks it
   runs only in the window: a watch that ends at night is reported at the first morning sweep.
+  Upgrade note (0.4.36): the gap record moved from `heartbeat-watch/<session>.<project>.exited` to
+  `heartbeat-watch/<session>.exited`, so a watch that ended during the upgrade from 0.4.35 to 0.4.36 is treated as
+  baseline once (no wake); `pr-watch.sh --audit` still lists a PR from it that owes an action.
 
 ## Requirements
 

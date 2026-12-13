@@ -22,8 +22,9 @@
 # time, are kept in <state>/<session>.exited): that is reported on the first sweep. A watch detached, or claimed by this
 # session's `pr-watch.sh --detach` (after a restart renamed the session, or one with no owner), after arming is picked
 # up on the next sweep; one re-claimed by another session is dropped; <log>.1 is never read. Only the session's oldest
-# live watcher (by pid-file age) follows the logs, so a session watching two projects is woken once per end; when it
-# exits, the next one takes the logs over on its next sweep, as at arm.
+# live watcher (by pid-file age, a tie in the same second to the lower pid) follows the logs, so a session watching two
+# projects is woken once per end. Each sweep checks it again: a watcher that is no longer the oldest stops following;
+# when the follower exits, the next one takes the logs over on its next sweep, as at arm.
 #
 # Business hours only: outside HEARTBEAT_WATCH_DAYS (default 1-5, Mon-Fri) and HEARTBEAT_WATCH_HOURS (default 8-19,
 # local, the status line's window) it pauses (no sweep, no exit, the deadline stopped) and sweeps again when the window
@@ -103,11 +104,13 @@ live_pid() {
   echo "$pid"
 }
 
-# first_watcher: this watcher is the session's oldest live heartbeat-watch.sh by pid-file age (a tie goes to the first
-# by name), the one that follows the session's pr-watch logs, so a session watching two projects is woken once per end.
-# Another project's pid file counts when, as in live_pid, its pid is alive and runs heartbeat-watch.sh <that project>.
+# first_watcher: this watcher is the session's oldest live heartbeat-watch.sh by pid-file age, the one that follows the
+# session's pr-watch logs, so a session watching two projects is woken once per end. The age has 1 s resolution: a tie
+# goes to the lower pid, which every watcher computes the same way. Another project's pid file counts when, as in
+# live_pid, its pid is alive and runs heartbeat-watch.sh <that project>. Checked on every sweep, so of two watchers that
+# both passed at arm (the other's pid file not yet written), the loser stops following on its next sweep.
 first_watcher() {
-  local f best='' prj pid
+  local f best='' bpid=0 prj pid
   for f in "$state/$session".*.pid; do
     [[ -f "$f" ]] || continue
     if [[ "$f" != "$pidf" ]]; then
@@ -117,8 +120,12 @@ first_watcher() {
       kill -0 "$pid" 2>/dev/null || continue
       ps -p "$pid" -o args= 2>/dev/null | awk -v p="$prj" '{for (i = 1; i < NF; i++)
         if ($i ~ /heartbeat-watch\.sh$/ && $(i + 1) == p) f = 1} END {exit !f}' || continue
+    else
+      pid=$$
     fi
-    [[ -n "$best" && ! "$f" -ot "$best" ]] || best=$f
+    if [[ -z "$best" || "$f" -ot "$best" ]] || { [[ ! "$best" -ot "$f" ]] && ((pid < bpid)); }; then
+      best=$f bpid=$pid
+    fi
   done
   [[ "$best" == "$pidf" ]]
 }
@@ -258,7 +265,8 @@ sweep_audit() {
 prdir="${KIT_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/prosper-agentkit}/pr-watch"
 cap="${PR_WATCH_FOLLOW_TAIL:-150}"
 [[ "$cap" =~ ^[0-9]+$ ]] || cap=150
-o_path=() o_head=() o_who=() o_off=() o_pid=() o_on=()
+drop_logs() { o_path=() o_head=() o_who=() o_off=() o_pid=() o_on=(); }
+drop_logs
 
 # Sets oi to the index of path $1, or -1.
 o_find() {
@@ -425,11 +433,21 @@ while :; do
       fi
     fi
   fi
-  if [[ -n "$scanned" ]]; then
-    scan_logs
-  elif first_watcher; then
-    scan_logs 1
-    scanned=1
+  # The follower is checked on every sweep. A watcher that becomes it takes the logs over as at arm; so does a follower
+  # that finds the session's record written since its previous scan (another watcher also followed the logs, reported
+  # what it saw and exited), so an end that one reported is not reported twice. One that is no longer the follower
+  # drops its logs (it writes no record), and takes them over again from scratch when it becomes the follower.
+  if first_watcher; then
+    if [[ -z "$scanned" || (-f "$exitf" && "$exitf" -nt "$mark") ]]; then
+      drop_logs
+      scan_logs 1
+      scanned=1
+    else
+      scan_logs
+    fi
+  elif [[ -n "$scanned" ]]; then
+    drop_logs
+    scanned=
   fi
   check_logs
   out=()
