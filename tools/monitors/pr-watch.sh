@@ -21,8 +21,10 @@
 # without one, follow it with --follow (or a Monitor on `tail -n +1 -F <log>` for every line live). A PR that already
 # has a live watcher gets none; its log path is printed. A detached one owned by another session is re-claimed for
 # this one (<log>.owner rewritten, "owner now <s>" logged) only when that owner has no live heartbeat-watch.sh and
-# this session is it renamed by a restart (a trailing -<digits> added or bumped), so a restarted session's re-detach
-# makes its heartbeat follow the watches armed before the restart; otherwise it says "owned by <s>; left with it".
+# this session is it renamed by a restart (a trailing -<k>, k >= 2, added or bumped), so a restarted session's re-detach
+# makes its heartbeat follow the watches armed before the restart; otherwise it says "owned by <s>; left with it". A
+# live watch with no owner (detached before owners were recorded, or with no DCH_SESSION) is claimed the same way by
+# any session with a valid DCH_SESSION.
 # Each detached run starts a fresh log; the previous run's is kept as
 # <log>.1 (its owner file as <log>.1.owner).
 #
@@ -133,14 +135,15 @@ owner_heard() {
   return 1
 }
 
-# renamed <old> <new>: <new> can be session <old> restarted under a new name. dch adds or bumps a trailing -<digits>
-# when it restarts a session whose name is in use (sec-1 -> sec-1-2 -> sec-1-3): one name is the other with one
-# trailing -<digits> removed, or both are equal with one removed each. This also matches two distinct sessions such
-# as perf-1 and perf-2; the live-heartbeat check (owner_heard) is what guards that case.
+# renamed <old> <new>: <new> can be session <old> restarted under a new name. dch adds or bumps a trailing -<k>, k 2
+# or more, when it restarts a session whose name is in use (sec-1 -> sec-1-2 -> sec-1-3): one name is the other with
+# one such suffix removed, or both are equal with one removed each. A -1 is part of the name, never a suffix, so perf-1
+# and perf-2 do not match; two distinct sessions such as perf-2 and perf-3 still do, and the live-heartbeat check
+# (owner_heard) is what guards that case.
 renamed() {
   local a=$1 b=$2
-  [[ "$a" =~ -[0-9]+$ ]] && a=${a%-*}
-  [[ "$b" =~ -[0-9]+$ ]] && b=${b%-*}
+  [[ "$a" =~ -([2-9]|[1-9][0-9]+)$ ]] && a=${a%-*}
+  [[ "$b" =~ -([2-9]|[1-9][0-9]+)$ ]] && b=${b%-*}
   [[ "$1" == "$b" || "$a" == "$2" || "$a" == "$b" ]]
 }
 
@@ -157,11 +160,14 @@ detach() {
     # heartbeat-watch.sh follows it. Only the log's own watch is re-claimed, not a plain run's. Every session pushes
     # as the same user, so --audit lists other sessions' PRs too, and their re-detach must not take a watch from an
     # owner that is still woken by it: re-claimed only when the owner has no live heartbeat and this is it renamed.
+    # A watch with no owner (detached by kit 0.4.34 or older, or with no valid DCH_SESSION) is claimed by any session,
+    # since no heartbeat follows it. A session that still follows it with --follow then has a second notifier: one end
+    # wakes both, a duplicate wake and never a missed one.
     wpid=$(sed -n 's/.* detached watch started (pid \([0-9]*\))$/\1/p' "$logf" 2>/dev/null | tail -n 1)
     o=$(log_owner "$logf")
     if [[ "${DCH_SESSION:-}" =~ ^[0-9A-Za-z._-]{1,64}$ && -n "$wpid" ]] && grep -qxF "$wpid" <<<"$live" &&
       [[ "$o" != "$DCH_SESSION" ]]; then
-      if ! owner_heard "$o" && renamed "$o" "$DCH_SESSION" && set_owner "$logf"; then
+      if { [[ -z "$o" ]] || { ! owner_heard "$o" && renamed "$o" "$DCH_SESSION"; }; } && set_owner "$logf"; then
         echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) detached watch of $key: owner now $DCH_SESSION" >>"$logf"
         echo "pr-watch: $key owner now $DCH_SESSION"
       else

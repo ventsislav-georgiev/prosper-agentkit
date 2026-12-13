@@ -18,10 +18,12 @@
 # file, from before them, by its start line "starting by <DCH_SESSION>"), and exits 0 when one gets its end line (its
 # last PR_WATCH_FOLLOW_TAIL (150) lines and its exit code, each line prefixed "repo#n: ") or its watch pid is gone with
 # no end line ("repo#n: watch gone, re-arm"). A log that had ended, or whose watch was gone, at arm time is not new,
-# unless that happened after this session and project's previous watcher finished (the logs it still followed, and its
-# finish time, are kept in <state>/<session>.<project>.exited): that is reported on the first sweep. A
-# watch detached, or re-claimed by this session's `pr-watch.sh --detach` (after a restart renamed the session), after
-# arming is picked up on the next sweep; one re-claimed by another session is dropped; <log>.1 is never read.
+# unless that happened after the session's previous log follower finished (the logs it still followed, and its finish
+# time, are kept in <state>/<session>.exited): that is reported on the first sweep. A watch detached, or claimed by this
+# session's `pr-watch.sh --detach` (after a restart renamed the session, or one with no owner), after arming is picked
+# up on the next sweep; one re-claimed by another session is dropped; <log>.1 is never read. Only the session's oldest
+# live watcher (by pid-file age) follows the logs, so a session watching two projects is woken once per end; when it
+# exits, the next one takes the logs over on its next sweep, as at arm.
 #
 # Business hours only: outside HEARTBEAT_WATCH_DAYS (default 1-5, Mon-Fri) and HEARTBEAT_WATCH_HOURS (default 8-19,
 # local, the status line's window) it pauses (no sweep, no exit, the deadline stopped) and sweeps again when the window
@@ -85,9 +87,10 @@ owned_by=
 state="${KIT_STATE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/prosper-agentkit}/heartbeat-watch"
 key="$session.$project"
 pidf="$state/$key.pid"
-# Written when an armed watcher finishes (its mtime is that time): the logs it still followed, one path per line. The
-# next arm reads it, so a watch that ended or went in the gap between two watchers is news, not baseline.
-exitf="$state/$key.exited"
+# Written when a watcher that followed the session's pr-watch logs finishes (its mtime is that time): the logs it still
+# followed, one path per line. The next watcher to follow them reads it, so a watch that ended or went in the gap
+# between two watchers is news, not baseline. One per session, not per project: only one watcher follows the logs.
+exitf="$state/$session.exited"
 scanned=
 
 # The pid in the pid file when that process is alive and is a heartbeat-watch.sh of this project (not a reused pid).
@@ -98,6 +101,26 @@ live_pid() {
   ps -p "$pid" -o args= 2>/dev/null | awk -v p="$project" '{for (i = 1; i < NF; i++)
     if ($i ~ /heartbeat-watch\.sh$/ && $(i + 1) == p) f = 1} END {exit !f}' || return 1
   echo "$pid"
+}
+
+# first_watcher: this watcher is the session's oldest live heartbeat-watch.sh by pid-file age (a tie goes to the first
+# by name), the one that follows the session's pr-watch logs, so a session watching two projects is woken once per end.
+# Another project's pid file counts when, as in live_pid, its pid is alive and runs heartbeat-watch.sh <that project>.
+first_watcher() {
+  local f best='' prj pid
+  for f in "$state/$session".*.pid; do
+    [[ -f "$f" ]] || continue
+    if [[ "$f" != "$pidf" ]]; then
+      prj=${f##*/} prj=${prj#"$session".} prj=${prj%.pid}
+      pid=$(cat "$f" 2>/dev/null) || continue
+      [[ "$pid" =~ ^[0-9]+$ ]] || continue
+      kill -0 "$pid" 2>/dev/null || continue
+      ps -p "$pid" -o args= 2>/dev/null | awk -v p="$prj" '{for (i = 1; i < NF; i++)
+        if ($i ~ /heartbeat-watch\.sh$/ && $(i + 1) == p) f = 1} END {exit !f}' || continue
+    fi
+    [[ -n "$best" && ! "$f" -ot "$best" ]] || best=$f
+  done
+  [[ "$best" == "$pidf" ]]
 }
 
 if [[ -n "$check" ]]; then
@@ -344,8 +367,9 @@ base_plan=$plan
 base_audit= have_audit=
 sweep_audit && { base_audit=$audit; have_audit=1; }
 last_audit=$SECONDS
-scan_logs 1
-scanned=1
+# Only the session's first watcher follows its logs (scanned set); another one takes them over, as at arm, on the first
+# sweep after the first is gone.
+first_watcher && { scan_logs 1; scanned=1; }
 
 # Sets $dow (1-7) and $sod (local seconds since midnight). HEARTBEAT_WATCH_CLOCK (tests) prints what date does here.
 clock() {
@@ -401,7 +425,12 @@ while :; do
       fi
     fi
   fi
-  scan_logs
+  if [[ -n "$scanned" ]]; then
+    scan_logs
+  elif first_watcher; then
+    scan_logs 1
+    scanned=1
+  fi
   check_logs
   out=()
   if [[ -n "$found" ]]; then
