@@ -4,13 +4,18 @@
 # Usage: k8s-deploy-watch.sh <kube-context> <namespace> <deployment>
 #
 # Unreachable: silent until the recovery line. Not found: loud (exit 2 at arm time, a line mid-watch).
-# Pods: sorted <pod>@<12 hex of the imageID>, which shows a restart onto a re-pushed mutable tag.
+# Pods: sorted <pod>@<12 hex of the imageID>#<pod-template-hash>; the imageID shows a restart onto a re-pushed
+# mutable tag, the hash which ReplicaSet the pod belongs to.
 # K8S_DEPLOY_WATCH_INTERVAL overrides the poll interval in seconds (default 300).
-# Settled (exit 0, one line): observedGeneration >= generation (the controller has seen the current spec), then
-# ready == updated == replicas and every pod runs one imageID (none pending), or 0 replicas and no pods. A pod's
+# Settled: observedGeneration >= generation (the controller has seen the current spec), then ready == updated ==
+# replicas and every pod runs one imageID (none pending) on one pod-template-hash, or 0 replicas and no pods. A pod's
 # imageID is that of the container named like spec containers[0], so an injected sidecar cannot stand in for the app.
-# Exit 0 needs a rollout seen: a settle after a read that was not settled, or at a generation above the arm-time one.
-# A settle with neither (armed before the apply, the old rollout still in place) exits 5 "already settled at arm".
+# Exit 0 (one line) needs a rollout seen: the settled hash is not the one hash every pod carried at arm time (the
+# first read). A resize or a pod restart keeps the hash; a template change, `kubectl rollout restart` included, mints a
+# new one. Two or more hashes at arm (armed mid-rollout, right after the apply): any one-hash settle is seen,
+# a rollback to the old hash included.
+# Scaled to zero counts as seen when pods were running at arm. Otherwise (armed before the apply, the old rollout
+# still in place) it exits 5 "already settled at arm", naming the hash.
 # K8S_DEPLOY_WATCH_UNTIL: deadline in seconds of poll sleeps (default 14400, 4 h; 0 = off), outages included: exit 4.
 # Exits 0 settled, 2 not found at arm time, 4 deadline, 5 already settled at arm, 64 usage.
 set -uo pipefail
@@ -41,12 +46,16 @@ probe() {
     --request-timeout=15s --ignore-not-found "$@" 2>/dev/null
 }
 
-# Arm-time check: refuse a watch that cannot report. The generation it reads is the arm-time one.
-armed=$(probe -o jsonpath='{.metadata.generation}')
+# Arm-time check: refuse a watch that cannot report.
+armed=$(probe -o name)
 rc=$?
-# Only a whole number reaches the arithmetic below; anything else (or no read) means no arm-time generation.
-arm_gen=""
-[[ "$armed" =~ ^[0-9]+$ ]] && arm_gen="$armed"
+# The arm-time hashes come from the first loop read, which runs with no sleep before it: "pending" until then.
+# No arm set ("none": that read or its pods read failed, as when unreachable at arm) makes every settle exit 5.
+# Treating any settled hash as seen instead would let the old rollout, settled once the cluster answers, pass as the
+# deploy done: the false exit 0 this check exists to stop. Exit 5 names the hash and leaves the judgement to the reader.
+arm="pending"
+arm_hashes=""
+arm_pods=""
 if [[ $rc -ne 0 ]]; then
   # Not fatal: usually the VPN is not up yet.
   echo "$(date -u +%H:%M:%SZ) cannot reach $CTX yet — arming anyway; the first reachable read reports"
@@ -63,7 +72,6 @@ blind=1
 selector=""
 pods_prev=""
 used=0
-unsettled=0
 while true; do
   line=$(probe -o jsonpath='{.status.readyReplicas}/{.status.replicas} {.status.updatedReplicas} {.metadata.generation} {.status.observedGeneration} {.spec.template.spec.containers[0].name} {.spec.template.spec.containers[0].image}')
   rc=$?
@@ -118,11 +126,12 @@ while true; do
     # same image in old and new pods. Only a valid container name goes into the jsonpath; any other falls back to [0].
     status='containerStatuses[0]'
     [[ "$cname" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] && status="containerStatuses[?(@.name==\"$cname\")]"
+    # <pod>@<imageID>#<pod-template-hash>, one pod per line.
+    each="{.metadata.name}@{.status.$status.imageID}#{.metadata.labels.pod-template-hash}{\"\\n\"}"
     if [[ -n "$selector" ]] && raw=$(kubectl --context "$CTX" -n "$NS" get pods -l "$selector" \
-        --request-timeout=15s 2>/dev/null \
-        -o jsonpath="{range .items[*]}{.metadata.name}@{.status.$status.imageID}{\"\\n\"}{end}"); then
-      # imageID is <repo>@sha256:<64 hex>: keep 12 hex; empty after the @ is pending.
-      pods=$(sed -E '/^$/d; s#@.*sha256:([0-9a-f]{12})[0-9a-f]*$#@\1#; s#@$#@pending#' <<<"$raw" \
+        --request-timeout=15s 2>/dev/null -o jsonpath="{range .items[*]}$each{end}"); then
+      # imageID is <repo>@sha256:<64 hex>: keep 12 hex; empty between the @ and the # is pending.
+      pods=$(sed -E '/^$/d; s|@.*sha256:([0-9a-f]{12})[0-9a-f]*#|@\1#|; s|@#|@pending#|' <<<"$raw" \
         | sort | paste -sd, -)
       [[ -z "$pods" ]] && pods="none"
       if [[ -z "$pods_prev" ]]; then
@@ -139,33 +148,50 @@ while true; do
     # Whole numbers only reach the arithmetic; expanded, so an unguarded empty value is an error, not a silent 0.
     # shellcheck disable=SC2004
     [[ "$obs $gen" =~ ^[0-9]+\ [0-9]+$ ]] && (( $obs >= $gen )) && observed=1
-    ids=$(tr , '\n' <<<"$pods" | sed 's#.*@##' | sort -u)
+    # Each pod is <pod>@<id>#<hash>; "none" has neither.
+    ids=$(tr , '\n' <<<"$pods" | sed -E 's/.*@//; s/#.*//' | sort -u)
+    hashes=$(tr , '\n' <<<"$pods" | sed -E 's/.*#//' | sort -u)
+    if [[ "$arm" == pending ]]; then
+      # The first read is the arm-time state. A pods read that failed leaves no arm set.
+      arm="none"
+      if [[ -n "$pods" ]]; then
+        arm="set"
+        arm_pods="$pods"
+        arm_hashes="$hashes"
+        # Two or more hashes at arm: a rollout already in progress (armed right after the apply). Its end, on any one
+        # hash, a rollback to the old one included, is the rollout seen: the arm set is emptied.
+        [[ "$hashes" == *$'\n'* ]] && arm_hashes=""
+      fi
+    fi
     how=""
+    seen=0
     if [[ $observed -eq 1 && "${ready#*/}" == 0 ]]; then
-      # Scaled to zero: settled once no pods are left (terminating ones still list).
-      [[ "$pods" == none ]] && how="scaled to zero with no pods"
+      # Scaled to zero: settled once no pods are left (terminating ones still list). No hash: seen when pods ran at arm.
+      if [[ "$pods" == none ]]; then
+        how="scaled to zero with no pods"
+        [[ "$arm" == set && "$arm_pods" != none ]] && seen=1
+      fi
     elif [[ $observed -eq 1 && -n "$pods" && "$pods" != none && "$ids" != *$'\n'* && "$ids" != pending \
-        && "${ready%/*}" == "${ready#*/}" && "${updated:-0}" == "${ready#*/}" ]]; then
-      # Settled: ready == updated == replicas, and the pods share one imageID with none pending.
-      how="every pod on @$ids"
+        && "$hashes" != *$'\n'* && "${ready%/*}" == "${ready#*/}" && "${updated:-0}" == "${ready#*/}" ]]; then
+      # Settled: ready == updated == replicas, and the pods share one imageID, none pending, on one hash.
+      how="every pod on @$ids, hash $hashes"
+      # Seen: a hash no pod carried at arm. A resize or a restarted pod keeps the old one.
+      [[ "$arm" == set && $'\n'"$arm_hashes"$'\n' != *$'\n'"$hashes"$'\n'* ]] && seen=1
     fi
     if [[ -n "$how" ]]; then
-      # A settle counts only after a rollout was seen: a read that was not settled, or a generation above the
-      # arm-time one (a rollout can begin and finish between two polls). Otherwise it is the state at arm time: armed
-      # before the apply, this is the previous rollout.
-      newer=0
-      [[ -n "$arm_gen" ]] && (( gen > arm_gen )) && newer=1
-      if [[ $unsettled -eq 1 || $newer -eq 1 ]]; then
+      if [[ $seen -eq 1 ]]; then
         echo "$(date -u +%H:%M:%SZ) $NS/$DEPLOY settled: $line, $how — watch done"
         exit 0
       fi
-      echo "$(date -u +%H:%M:%SZ) already settled at arm: $NS/$DEPLOY $line, generation $gen, $how; no rollout seen." \
+      why="no pods read at arm"
+      [[ "$arm" == set ]] && why="already so at arm (pods: $arm_pods)"
+      echo "$(date -u +%H:%M:%SZ) already settled at arm: $NS/$DEPLOY $line, $how; no rollout seen, $why." \
         "If that is the new image the deploy is done; otherwise re-arm after the apply"
       exit 5
     fi
-    # Not settled. A read whose pods could not be listed proves nothing, so it does not count.
-    [[ -n "$pods" ]] && unsettled=1
   fi
+  # Only the first read is the arm-time one: a first read that found nothing leaves no arm set.
+  [[ "$arm" == pending ]] && arm="none"
   # The deadline counts the sleeps, outages included.
   if [[ $UNTIL -gt 0 && $used -ge $UNTIL ]]; then
     echo "$(date -u +%H:%M:%SZ) deadline: $NS/$DEPLOY not settled after K8S_DEPLOY_WATCH_UNTIL=${UNTIL}s" \
