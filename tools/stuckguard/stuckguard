@@ -4,12 +4,14 @@ __doc__ = """stuckguard: run a build or test command with a hard deadline and a 
 
 usage: stuckguard [--deadline <dur>] [--quiet <dur>] [--dir <path>] [--] <command> [args...]
        stuckguard [--deadline <dur>] [--quiet <dur>] [--dir <path>] '<shell command line>'   (one argument: bash -c)
+       stuckguard --arm [--deadline <dur>] [--quiet <dur>] [--dir <path>]; <command line>   (watch the calling shell)
 
 <dur> is a whole number with an optional unit: 90s, 30m, 2h (a bare number is seconds). Defaults come from the
 environment, else 30m and 15m: STUCKGUARD_DEADLINE, STUCKGUARD_QUIET. --dir is the folder whose file writes count as
 activity (default: the current folder). STUCKGUARD_POLL (default 5, seconds) is how often the group is measured;
 STUCKGUARD_SCAN (default 60, seconds) how often at most the folder is scanned, a scan stopping after
-STUCKGUARD_SCAN_TIMEOUT (default 20, seconds); STUCKGUARD_GRACE (default 10, seconds) is the wait between TERM and KILL.
+STUCKGUARD_SCAN_TIMEOUT (default 20, seconds); STUCKGUARD_GRACE (default 10, seconds) is the wait between TERM and KILL;
+STUCKGUARD_SNAPSHOT_LIMIT (default 60, seconds) is the one limit all snapshot jobs share.
 
 The command runs in its own process group (a new session). Its stdout and stderr, combined, pass through and are
 teed to a log in <kit state>/stuckguard/ (KIT_STATE_DIR, else $XDG_DATA_HOME or ~/.local/share, then
@@ -17,7 +19,8 @@ prosper-agentkit).
 
 - Exits with the command's own code (128+N for a signal) when it ends on its own.
 - Deadline: snapshots every process of the group (jstack for a java process when jstack is on PATH, else macOS
-  `sample <pid> 3`, else ps alone) to <log>.snapshot.txt, sends TERM to the group, KILL after the grace, prints the
+  `sample <pid> 3`, else ps alone; a job still running at the shared limit is killed and marked "(timed out)") to
+  <log>.snapshot.txt, sends TERM to the group, KILL after the grace, prints the
   last 40 log lines, the snapshot path and the log path, and exits 124.
 - Quiet: no new output AND the group gained under 5% of one core of CPU time AND no file written under --dir
   (6 levels deep, .git and the kit state folder skipped; a scan that times out counts as a write) for the quiet
@@ -33,12 +36,25 @@ prosper-agentkit).
 It signals only its own process group, by pgid, never by name or pattern. A process that leaves the group (a daemon
 that calls setsid, or a Gradle daemon that was already running and runs the tests in its own JVM) is outside it:
 killing the group still cancels the client's build, but the snapshot misses that process.
+
+--arm runs nothing: any argument besides its flags (a command, `--`) exits 2. Its parent process must be bash, zsh
+or sh (else exit 2, not armed); it forks a detached watcher on that shell (its own session, SIGHUP ignored; pids and
+start times in <kit state>/stuckguard/<time>-arm-<shell pid>.arm while it runs) and exits 0 at once, so the shell
+goes on to the command after the `;`. The watcher ends when the shell does. Activity is CPU time of the shell and its
+descendants (a ppid walk at each poll), file writes under --dir (the rules above), or growth of the shell's stdout when
+that is a regular file. At the deadline, or after the quiet duration with no activity (--quiet 0: never), it writes
+a snapshot, prints a DEADLINE or STUCK line with the snapshot path to that stdout, sends TERM to the descendants and
+then the shell, and KILL after the grace. It signals by pid only, only while the shell's start time is unchanged,
+never itself, pid 1, a claude or dch process (by name, or a node whose script is one), nor anything under such a
+process (its subtree is not counted either). A process that left the tree (setsid, reparented to pid 1, a Gradle
+daemon that was already running) is not watched, not snapshotted and not killed.
 """
 import os
 import re
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -80,24 +96,62 @@ def cpu_secs(text):
     return days * 86400 + secs
 
 
-def group(pgid):
-    """[(pid, cpu seconds, comm)] of the processes in process group pgid."""
-    out = subprocess.run(["/bin/ps", "-A", "-o", "pgid=,pid=,cputime=,comm="],
-                         capture_output=True, text=True).stdout
-    procs = []
+PS_ENV = dict(os.environ, LC_ALL="C", TZ="UTC0")  # every start time is read in one locale and zone, so they compare
+
+
+def table():
+    """[(pid, ppid, pgid, cpu seconds, stat, comm, start time)] of every process, from one ps call."""
+    out = subprocess.run(["/bin/ps", "-A", "-o", "pid=,ppid=,pgid=,cputime=,stat=,lstart=,comm="],
+                         capture_output=True, text=True, env=PS_ENV).stdout
+    rows = []
     for line in out.splitlines():
-        f = line.split(None, 3)
-        if len(f) < 4 or f[0] != str(pgid):
+        f = line.split(None, 10)  # lstart is 5 words in the C locale: "Mon Dec  7 10:00:00 2026"
+        if len(f) < 11:
             continue
         try:
-            procs.append((int(f[1]), cpu_secs(f[2]), f[3]))
+            rows.append((int(f[0]), int(f[1]), int(f[2]), cpu_secs(f[3]), f[4], f[10], " ".join(f[5:10])))
         except ValueError:
             continue
-    return procs
+    return rows
+
+
+def group(pgid):
+    """[(pid, cpu seconds, comm)] of the processes in process group pgid."""
+    return [(r[0], r[3], r[5]) for r in table() if r[2] == pgid]
+
+
+def tree(root):
+    """[(pid, cpu seconds, comm, start time)] of root and its live descendants (a ppid walk), root first; [] when root
+    is gone. The walk stops at a protected process: it and its descendants are left out (not counted, not signalled)."""
+    rows = [r for r in table() if not r[4].startswith("Z")]
+    kids = {}
+    for r in rows:
+        kids.setdefault(r[1], []).append(r)
+    out = [(r[0], r[3], r[5], r[6]) for r in rows if r[0] == root]
+    i = 0
+    while out and i < len(out):
+        out += [(r[0], r[3], r[5], r[6]) for r in kids.get(out[i][0], []) if r[0] != root and not protected(r[0], r[5])]
+        i += 1
+    return out
 
 
 def lstart(pid):
-    return subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return " ".join(subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                                   env=PS_ENV).stdout.split())
+
+
+def lstarts(pids):
+    """{pid: start time} of the pids still alive (zombies left out)."""
+    if not pids:
+        return {}
+    out = subprocess.run(["/bin/ps", "-o", "pid=,stat=,lstart=", "-p", ",".join(map(str, pids))],
+                         capture_output=True, text=True, env=PS_ENV).stdout
+    starts = {}
+    for line in out.splitlines():
+        f = line.split(None, 2)
+        if len(f) == 3 and not f[1].startswith("Z"):
+            starts[int(f[0])] = " ".join(f[2].split())  # single spaces, as table() has it
+    return starts
 
 
 def watched(path):
@@ -120,17 +174,19 @@ def files_written(top, stamp, skip, limit):
     return bool(r.stdout.strip())
 
 
-def snapshot(pgid, path, command):
-    procs = group(pgid)
+def snapshot(pgid, path, command, procs=None, head=None):
+    """ps, then jstack or sample, of procs (default: the process group pgid) into path; returns their pids."""
+    procs = group(pgid) if procs is None else procs
     pids = [p[0] for p in procs]
     with open(path, "w") as f:
-        f.write("stuckguard snapshot %s\ncommand: %s\npgid: %d\n\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), command, pgid))
+        f.write("stuckguard snapshot %s\n%s\n\n" % (time.strftime("%Y-%m-%d %H:%M:%S"),
+                                                  head or "command: %s\npgid: %d" % (command, pgid)))
         if pids:
             f.write(subprocess.run(["/bin/ps", "-o", "pid,ppid,pgid,stat,etime,cputime,command", "-p",
                                     ",".join(map(str, pids))], capture_output=True, text=True).stdout)
         jstack, sample = shutil.which("jstack"), shutil.which("sample")
         jobs = []
-        for pid, _, comm in procs:
+        for pid, _, comm, *_ in procs:
             if os.path.basename(comm) == "java" and jstack:
                 cmd, out = [jstack, str(pid)], None
             elif sample:
@@ -138,14 +194,24 @@ def snapshot(pgid, path, command):
                 cmd = [sample, str(pid), "3", "-file", out]
             else:
                 continue
-            jobs.append((pid, cmd, out, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                                         stdin=subprocess.DEVNULL, text=True)))
-        for pid, cmd, out, p in jobs:
+            # its output goes to a file, not a pipe: a killed sampler's child could hold a pipe open
+            text_file = "%s.%d.out" % (path, pid)
+            with open(text_file, "w") as tf:
+                jobs.append((pid, cmd, out, text_file, subprocess.Popen(cmd, stdout=tf, stderr=subprocess.STDOUT,
+                                                                        stdin=subprocess.DEVNULL)))
+        # one limit shared by every job (checked by main), so n hung samplers cannot delay the kill n times
+        end = time.monotonic() + dur(os.environ.get("STUCKGUARD_SNAPSHOT_LIMIT", "60"), "STUCKGUARD_SNAPSHOT_LIMIT")
+        for pid, cmd, out, text_file, p in jobs:
+            note = ""
             try:
-                text = p.communicate(timeout=60)[0]
+                p.wait(timeout=max(0.0, end - time.monotonic()))
             except subprocess.TimeoutExpired:
                 p.kill()
-                text = p.communicate()[0] + "\n(timed out)\n"
+                p.wait()
+                note = "\n(timed out)\n"
+            with open(text_file, errors="replace") as tf:
+                text = tf.read() + note
+            os.unlink(text_file)
             f.write("\n===== pid %d: %s\n%s" % (pid, " ".join(cmd), text))
             if out and os.path.exists(out):
                 with open(out) as s:
@@ -216,6 +282,196 @@ def enforce(argv):
     return 0
 
 
+SHELLS = ("bash", "zsh", "sh")
+
+
+def dch_name(name):
+    """A dch binary's name: dch, dch-<x>, or a build's <n>-master-dch or <n>-cand-dch."""
+    return bool(re.fullmatch(r"dch.*|.+-(?:master|cand)-dch", name))
+
+
+def node_script(args):
+    """The script of a node command line (argv without node): its first non-option argument; None when there is none.
+    shortcut: args come from ps split on spaces, so a script path with a space is cut there, and the value of an
+    option such as `-r <module>` reads as the script (either way the node reads as unprotected); read argv with sysctl
+    KERN_PROCARGS2 and skip option values if Claude Code is ever launched that way."""
+    for a in args:
+        if not a.startswith("-"):
+            return a
+    return None
+
+
+def protected(pid, comm):
+    """Never signalled by the arm watcher, nor walked into: a Claude Code or dch process, by its name, or a node process
+    whose script is one (named claude or a dch name, or the claude-code package's cli entry). A path that merely holds
+    "claude" or "dch" (a worktree, a scratch folder) protects nothing."""
+    name = os.path.basename(comm).lstrip("-").lower()
+    if name == "claude" or dch_name(name):
+        return True
+    if name == "node":
+        args = subprocess.run(["/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+        script = node_script(args.split()[1:]) or ""
+        base = os.path.basename(script).lower()
+        return base == "claude" or dch_name(base) or bool(re.search(r"/claude-code/cli\.m?js$", script))
+    return False
+
+
+def kill_tree(shell, shell_start, grace):
+    """TERM the shell's descendants, then the shell; KILL what is left of them after the grace. By pid only; never this
+    process, its parent, pid 1, a protected process or anything under one (tree() stops there). Refused (None) unless
+    the shell is still the process that started at shell_start. Returns the pids signalled."""
+    if not shell_start or lstart(shell) != shell_start:
+        return None
+    me = {os.getpid(), os.getppid(), 1}
+    procs = [p for p in tree(shell)[1:] if p[0] not in me]
+    starts = {p[0]: p[3] for p in procs}  # read in the same ps call as the walk: no window for a reused pid
+    kids = list(starts)
+    for pid in kids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    victims = list(kids)
+    if lstart(shell) == shell_start:
+        starts[shell] = shell_start
+        victims.append(shell)
+        try:
+            os.kill(shell, signal.SIGTERM)
+        except OSError:
+            pass
+    end = time.monotonic() + grace
+    while time.monotonic() < end:
+        left = lstarts(victims)
+        if not any(left.get(p) == starts[p] for p in victims):
+            return victims
+        time.sleep(0.2)
+    left = lstarts(victims)
+    for pid in victims:
+        if left.get(pid) == starts[pid]:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    return victims
+
+
+def watch(shell, shell_start, deadline, quiet, top, wdir, poll, grace, scan, scan_limit, base, sd):
+    """The detached arm watcher: ends when the shell does; at the deadline or quiet, snapshot, notice, kill_tree."""
+    try:
+        st = os.fstat(1)
+        out_file, size = stat.S_ISREG(st.st_mode), st.st_size
+    except OSError:
+        out_file, size = False, 0
+    stamp = base + ".stamp"
+    open(stamp, "w").close()
+    start = time.monotonic()
+    deadline_at = start + deadline
+    last_act, last_poll, next_poll, next_scan = start, start, start + poll, start + scan
+    last_cpu = sum(p[1] for p in tree(shell))
+    while True:
+        time.sleep(min(0.5, poll))
+        try:
+            os.kill(shell, 0)
+        except ProcessLookupError:
+            return 0
+        except OSError:
+            pass
+        now = time.monotonic()
+        if now < next_poll:
+            continue
+        next_poll = now + poll
+        if lstart(shell) != shell_start:
+            return 0
+        procs = tree(shell)
+        if now >= deadline_at:
+            kind, why = "DEADLINE", "still running after %ds" % deadline
+        else:
+            active = False
+            cpu = sum(p[1] for p in procs)
+            if cpu - last_cpu >= CPU_MIN * (now - last_poll):
+                active = True
+            last_cpu, last_poll = cpu, now
+            if out_file:
+                try:
+                    s = os.fstat(1).st_size
+                except OSError:
+                    s = size
+                if s != size:
+                    active, size = True, s
+            if not active and top and quiet and (now >= next_scan or now - last_act >= quiet):
+                t0 = time.time()
+                active = files_written(top, stamp, sd, scan_limit)
+                os.utime(stamp, (t0, t0))
+                next_scan = time.monotonic() + scan
+            if active:
+                last_act = now
+                continue
+            if not quiet or now - last_act < quiet:
+                continue
+            kind = "STUCK"
+            why = "no CPU time, %s and %s for %ds" % (
+                "no output" if out_file else "output not watched (stdout is not a file)",
+                "no file written under %s" % top if top else
+                "file writes not watched (%s is /, the home folder or above it; pass --dir)" % wdir, quiet)
+        snap = base + ".snapshot.txt"
+        pids = snapshot(0, snap, None, procs=procs, head="armed: stuckguard --arm\nshell: %d, started %s\n%s: %s"
+                        % (shell, shell_start, kind, why))
+        if lstart(shell) != shell_start:
+            return 0  # ended on its own during the snapshot
+        try:
+            os.write(1, ("\nstuckguard: %s: %s; killing shell %d and its processes (pids %s); snapshot %s\n"
+                         % (kind, why, shell, " ".join(map(str, pids)) or "-", snap)).encode())
+        except OSError:
+            pass
+        kill_tree(shell, shell_start, grace)
+        return 0
+
+
+def arm(deadline, quiet, wdir, poll, grace, scan, scan_limit):
+    """--arm: refuse unless the parent is bash, zsh or sh; else fork a detached watcher on it and exit 0 at once."""
+    shell = os.getppid()
+    comm = subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(shell)], capture_output=True, text=True).stdout.strip()
+    name = os.path.basename(comm).lstrip("-")
+    shell_start = lstart(shell)
+    if name not in SHELLS or not shell_start:
+        print("stuckguard: --arm: not armed: parent process %d is %s, not bash, zsh or sh" % (shell, name or "gone"),
+              file=sys.stderr)
+        return 2
+    sd = state_dir()
+    base = os.path.join(sd, "%s-arm-%d" % (time.strftime("%Y%m%d-%H%M%S"), shell))
+    top, wdir = watched(wdir), os.path.realpath(wdir)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid:
+        os.waitpid(pid, 0)
+        return 0
+    try:
+        os.setsid()
+        if os.fork():
+            os._exit(0)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        null = os.open(os.devnull, os.O_RDWR)
+        os.dup2(null, 0)
+        os.dup2(null, 2)
+        os.chdir("/")
+        me = os.getpid()
+        with open(base + ".arm", "w") as f:
+            f.write("watcher %d %s\nshell %d %s\ndeadline %ds quiet %ds dir %s\n"
+                    % (me, lstart(me), shell, shell_start, deadline, quiet, top or "-"))
+        try:
+            watch(shell, shell_start, deadline, quiet, top, wdir, poll, grace, scan, scan_limit, base, sd)
+        finally:
+            for ext in (".arm", ".stamp"):
+                try:
+                    os.unlink(base + ext)
+                except OSError:
+                    pass
+    finally:
+        os._exit(0)
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--_enforce":
         sys.exit(enforce(sys.argv[2:]))
@@ -225,15 +481,23 @@ def main():
     poll = max(1, dur(env.get("STUCKGUARD_POLL", "5"), "STUCKGUARD_POLL"))
     grace = dur(env.get("STUCKGUARD_GRACE", "10"), "STUCKGUARD_GRACE")
     scan = dur(env.get("STUCKGUARD_SCAN", "60"), "STUCKGUARD_SCAN")
+    dur(env.get("STUCKGUARD_SNAPSHOT_LIMIT", "60"), "STUCKGUARD_SNAPSHOT_LIMIT")  # read again by snapshot()
     try:
         scan_limit = float(env.get("STUCKGUARD_SCAN_TIMEOUT", "20"))
     except ValueError:
         die("bad STUCKGUARD_SCAN_TIMEOUT (seconds)")
     wdir = "."
+    armed = False
     args = sys.argv[1:]
     while args:
         a = args[0]
+        if a == "--arm":
+            armed = True
+            args = args[1:]
+            continue
         if a == "--":
+            if armed:
+                die("--arm takes no command")
             args = args[1:]
             break
         m = re.fullmatch(r"--(deadline|quiet|dir)(?:=(.*))?", a)
@@ -259,6 +523,10 @@ def main():
             die("unknown option %s" % a)
         else:
             break
+    if armed:
+        if args:
+            die("--arm takes no command")
+        return arm(deadline, quiet, wdir, poll, grace, scan, scan_limit)
     if not args:
         die("no command")
     argv = ["/bin/bash", "-c", args[0]] if len(args) == 1 else args

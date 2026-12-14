@@ -8,6 +8,7 @@
 #        pr-watch.sh --threads <pr-number|url> [owner/repo]
 #        pr-watch.sh --audit [owner]
 #        pr-watch.sh --external <pr-number|url> [owner/repo] --pid <pid>
+#        pr-watch.sh --hold <pr-number|url> [owner/repo] --oq <project> <question id>
 #
 # Exits 0 once merged or closed, 3 when the author owes the next action (named on the last line): new review comments,
 # unresolved threads at the start, a draft, a merge conflict, CI red with a failed step or after the reruns are spent,
@@ -38,13 +39,23 @@
 # --audit lists your open PRs (under owner, or everywhere) that are draft, CHANGES_REQUESTED, hold unresolved threads,
 # are DIRTY or red, or have no live watcher (a running `pr-watch.sh <n> <owner/repo>` or `pr-watch.sh <url>`, or a live
 # --external registration; a green one with nothing else owed reads "green, unmerged, no live watcher": it would stall), one line each with every reason. Exits 0
-# when nothing is owed, 3 otherwise, 1 when the query failed. Kills nothing.
+# when nothing is owed (a held PR prints but may owe nothing; see --hold), 3 otherwise, 1 when the query failed.
+# Kills nothing.
 #
 # --external registers a watch-only watcher for a PR the session (DCH_SESSION) watches by other means (its own script):
 # <log dir>/<n>.external, next to the PR's --detach log, holds the session, the pid and that pid's start time
 # (`ps -o lstart=`), written whole then moved. It counts while that pid is alive with the same start time, so a dead or
 # reused pid is ignored and needs no cleanup. It merges nothing. Refuses (64) without a valid DCH_SESSION or a live pid.
 # heartbeat-watch.sh reads it to tell which session an --audit line belongs to.
+#
+# --hold marks a PR that waits on an operator question (a ledger OQ only the operator can rule), so it needs no watcher
+# until then: <log dir>/<n>.hold holds the session (DCH_SESSION), the ledger project and the question id. While
+# `todo.py questions <project> --status OPEN` lists it, --audit reads the PR as "held on <project> <id>" instead of
+# "no live watcher", and the line counts as owed only for the author's own actions (draft, changes requested,
+# unresolved threads, DIRTY), never for red or the missing watcher; the count line ends ", <h> held". Once the question is ruled, dropped or gone, or the ledger cannot be read, the hold is void and the
+# PR reads as unwatched again, so its owner re-arms a watch. A live watcher outranks it. Refused unless the question is
+# OPEN when written; a hold by another session is replaced (the last one wins). heartbeat-watch.sh reads its session
+# as the PR's owner, after a live --external registration and before the log's owner.
 #
 # Passing a local repo dir enables the last-resort retrigger: an empty commit pushed with plumbing,
 # which is the only retrigger that works when a provider outage killed the runs the merge gate
@@ -63,7 +74,7 @@ live_watchers() {
 }
 
 audit() {
-  local owner="${1:-}" rows live url repo num reasons green owed=0 total=0
+  local owner="${1:-}" rows live url repo num reasons green held auth owed=0 nheld=0 total=0
   # One batched GraphQL search: every state the audit reads rides on the search nodes. Ten per page: with each node's
   # reviewThreads(first:100) and check rollup, a 50-node page answers HTTP 502 for an account with ~40 open PRs.
   rows=$(gh api graphql --paginate -f q="is:pr is:open author:@me archived:false${owner:+ user:$owner}" \
@@ -82,15 +93,27 @@ audit() {
     total=$((total + 1))
     # A green PR with no watcher is the one nobody merges: it sits OPEN CLEAN until someone looks. A live --external
     # registration is a watcher too.
+    # A --hold on an OPEN operator question stands in for the watcher; a void one does not. A held PR prints, but only
+    # the author's own actions (draft, changes requested, unresolved threads, DIRTY) make it owed: red is what the
+    # operator's answer clears.
+    held='' auth=''
+    [[ ", $reasons," =~ ,\ (draft|CHANGES_REQUESTED|DIRTY|[0-9]+\ unresolved\ thread\(s\)), ]] && auth=1
     if ! grep -qxF "$repo#$num" <<<"$live" && [[ -z "$(ext_session "$(watch_log "$repo" "$num")")" ]]; then
-      [[ -z "$reasons" && "$green" == true ]] && reasons="green, unmerged, no live watcher" ||
-        reasons="${reasons:+$reasons, }no live watcher"
+      held=$(hold_on "$(watch_log "$repo" "$num")")
+      if [[ -n "$held" ]]; then reasons="${reasons:+$reasons, }held on $held"
+      elif [[ -z "$reasons" && "$green" == true ]]; then reasons="green, unmerged, no live watcher"
+      else reasons="${reasons:+$reasons, }no live watcher"; fi
     fi
     [[ -n "$reasons" ]] || continue
-    owed=$((owed + 1))
+    if [[ -n "$held" ]]; then
+      nheld=$((nheld + 1))
+      [[ -n "$auth" ]] && owed=$((owed + 1))
+    else
+      owed=$((owed + 1))
+    fi
     echo "$url  $reasons"
   done <<<"$rows"
-  echo "audit: $owed of $total open PR(s) owe an action"
+  echo "audit: $owed of $total open PR(s) owe an action, $nheld held"
   [[ $owed -eq 0 ]] || return 3
 }
 
@@ -145,6 +168,10 @@ ps_start() { local s=; read -r s < <(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/d
 
 # --external <pr|url> [owner/repo] --pid <pid>: a watch-only watcher held by DCH_SESSION, for a PR the session watches
 # by other means. The file is written whole, then moved.
+# drop_hold <log>: a watch supersedes a hold, so arming one (--detach, a plain run, --external) removes the PR's
+# <n>.hold (next to the log). Its holder is then no longer named the owner, and the file is never stale.
+drop_hold() { /bin/rm -f "${1%.log}.hold"; }
+
 external() {
   local a pr='' r='' pid='' num repo f st
   while (($#)); do
@@ -166,8 +193,60 @@ external() {
   f="${f%.log}.external"
   (umask 077 && mkdir -p "${f%/*}") || return 1
   printf '%s\n' "$DCH_SESSION" "$pid" "$st" >"$f.$$" && mv -f "$f.$$" "$f" || return 1
+  drop_hold "${f%.external}.log"
   echo "pr-watch: $repo#$num watched externally by $DCH_SESSION (pid $pid)"
   echo "registration: $f"
+}
+
+# oq_open <project> <question id>: the ledger lists that question as OPEN. Read only through
+# `todo.py questions <project> --status OPEN` (a JSON list of {qid, ...}); an unreadable ledger or bad JSON is not open.
+oq_open() {
+  local todo="${KIT_BIN:-}/todo.py"
+  [[ -x "$todo" ]] || todo="$(cd "$(dirname "$0")" && pwd -P)/../ledger/todo.py"
+  [[ -f "$todo" ]] || todo=todo.py
+  "$todo" questions "$1" --status OPEN 2>/dev/null | jq -e --arg q "$2" 'any(.[]; .qid == $q)' >/dev/null 2>&1
+}
+
+# hold_on <log>: "<project> <question id>" of the PR's --hold (<log dir>/<n>.hold: session, project, question id, one
+# per line) while that question is OPEN, else nothing: a ruled, dropped or missing question, or an unreadable ledger,
+# voids it, so the PR reads as unwatched again. heartbeat-watch.sh reads the session as the PR's owner.
+hold_on() {
+  local s pj q
+  { { read -r s && read -r pj && read -r q; } <"${1%.log}.hold"; } 2>/dev/null || return 0
+  [[ -n "$s" && -n "$pj" && -n "$q" ]] && oq_open "$pj" "$q" && echo "$pj $q"
+  return 0
+}
+
+# --hold <pr|url> [owner/repo] --oq <project> <question id>: the PR waits on an operator question, held by
+# DCH_SESSION. Refused (64) without a valid session, project or id, and (1) unless the question is OPEN now. A hold by
+# another session is replaced: the last one wins, and the line names the one it replaced.
+hold() {
+  local a pr='' r='' pj='' q='' num repo f s=
+  while (($#)); do
+    a=$1; shift
+    if [[ "$a" == --oq ]]; then pj=${1:-} q=${2:-}; shift $(($# < 2 ? $# : 2))
+    elif [[ -z "$pr" ]]; then pr=$a; else r=$a; fi
+  done
+  if [[ ! "${DCH_SESSION:-}" =~ ^[0-9A-Za-z._-]{1,64}$ ]]; then
+    echo "pr-watch: --hold needs a valid DCH_SESSION (the session that holds the PR)" >&2
+    return 64
+  fi
+  if [[ ! "$pj" =~ ^[0-9A-Za-z._-]{1,64}$ || ! "$q" =~ ^[0-9A-Za-z._-]{1,64}$ ]]; then
+    echo "usage: ${0##*/} --hold <pr-number|url> [owner/repo] --oq <project> <question id>" >&2
+    return 64
+  fi
+  target "--hold <pr-number|url> [owner/repo] --oq <project> <question id>" "$pr" "$r" || return
+  if ! oq_open "$pj" "$q"; then
+    echo "pr-watch: $pj $q is not an OPEN question (ruled, dropped, missing, or the ledger is unreadable); no hold written" >&2
+    return 1
+  fi
+  f=$(watch_log "$repo" "$num")
+  f="${f%.log}.hold"
+  { read -r s <"$f"; } 2>/dev/null
+  (umask 077 && mkdir -p "${f%/*}") || return 1
+  printf '%s\n' "$DCH_SESSION" "$pj" "$q" >"$f.$$" && mv -f "$f.$$" "$f" || return 1
+  echo "pr-watch: $repo#$num held by $DCH_SESSION on $pj $q${s:+ (replaces the hold by $s)}"
+  echo "hold: $f"
 }
 
 # owner_heard <session>: the session has a live heartbeat-watch.sh, so it is woken when its watches end. Its pid files
@@ -204,6 +283,7 @@ detach() {
   key="$repo#$num"
   logf=$(watch_log "$repo" "$num")
   dir="${logf%/*}"
+  drop_hold "$logf"
   live=$(live_watchers | awk -v k="$key" '$1 == k {print $2}')
   if [[ -n "$live" ]]; then
     echo "pr-watch: $key already has a live watcher (pid ${live%%$'\n'*}); none started"
@@ -353,9 +433,14 @@ if [[ "${1:-}" == --external ]]; then
   external "$@"
   exit
 fi
+if [[ "${1:-}" == --hold ]]; then
+  shift
+  hold "$@"
+  exit
+fi
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: ${0##*/} <pr-number|url> [owner/repo] [local-repo-dir] | --detach <pr> [owner/repo] [dir] | --follow <log|pr> | --threads <pr> | --audit [owner] | --external <pr> [owner/repo] --pid <pid>" >&2
+  echo "usage: ${0##*/} <pr-number|url> [owner/repo] [local-repo-dir] | --detach <pr> [owner/repo] [dir] | --follow <log|pr> | --threads <pr> | --audit [owner] | --external <pr> [owner/repo] --pid <pid> | --hold <pr> [owner/repo] --oq <project> <question id>" >&2
   exit 64
 fi
 PR="$1"
@@ -816,6 +901,7 @@ elif [[ "$REPO" == */* ]]; then
   unset _log _pid
 fi
 kill_duplicate_watchers
+[[ "$REPO" == */* ]] && drop_hold "$(watch_log "$REPO" "$PR_NUM")"
 
 prev=""
 prev_comment=""

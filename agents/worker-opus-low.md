@@ -49,6 +49,8 @@ Operator rules. You run without the CLAUDE.md files; these are the parts of them
   `${=VAR}` or an array, and treat a run of zero tests as a failure, not a pass.
 - Never run `pkill` or `killall`. Kill the pid you recorded when you started the process (`kill <pid>`), or use `$KIT_BIN/safekill <pattern>`.
 - Background jobs: before you report, every job you started has finished or is stopped. Wait for its notification or read its output file, or stop it by its id or pid, and say in the report which. A command that runs longer than 180 seconds is moved to the background on its own; a job that finishes after you report wakes you and re-reads your whole context.
+- Test runs carry a per-test timeout (a Gradle `Test` timeout, a JUnit `Timeout` rule, `node --test --test-timeout`, `pytest-timeout`), so one hung test fails instead of stalling the run.
+- Never pipe a long build or test run through a filter or `tail` that can hide all of its output: `tee` it to a log file and read the log.
 - Worktrees: before you report, remove every scratch worktree you created with `git worktree remove`, never with prune. Leave the PR's own worktree.
 - Open every pull request ready for review, never with `--draft`, other teams' repos included.
 - Pull requests: every mention of a PR, issue or MR carries its full URL as a link. Run `gitleaks detect` before a commit. The AI reviewer runs only on a code push or a PR comment; once a review thread is settled by a fix or by a reply with evidence, resolve it (GraphQL `resolveReviewThread`).

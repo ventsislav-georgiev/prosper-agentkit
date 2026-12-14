@@ -275,8 +275,9 @@ sweep_audit() {
 
 # Every session pushes as the same GitHub user, so every session's audit lists every session's PRs. own_flags keeps the
 # audit keys this watcher wakes on, before they are fingerprinted. A PR's owner is the session of its live
-# `pr-watch.sh --external` registration, else the owner of its pr-watch log (<log>.owner or the start line, even when
-# that watch has ended); an owner with no live heartbeat-watch.sh that audits the PR's repo owner counts as none.
+# `pr-watch.sh --external` registration, else the session of its `pr-watch.sh --hold` (<n>.hold, first line; read
+# whether or not its question is still OPEN, so the holder is the one woken when the hold goes void), else the owner
+# of its pr-watch log (<log>.owner or the start line, even when that watch has ended); an owner with no live heartbeat-watch.sh that audits the PR's repo owner counts as none.
 # Owned by this session: kept; by another: dropped (its own heartbeat wakes on it); by none: kept only by the holder,
 # the first live heartbeat-watch.sh of any session that audits that repo owner in pid-file name order (C locale, so
 # every watcher picks the same one; none found keeps it), so an unowned flag wakes one session while any heartbeat is
@@ -294,6 +295,7 @@ own_flags() {
       if [[ "$u" =~ /([^/]+)/([^/]+)/pull/([0-9]+)$ ]]; then
         ro=${BASH_REMATCH[1]} rn=${BASH_REMATCH[2]}
         o=$(ext_owner "$prdir/$ro/$rn/${BASH_REMATCH[3]}.external")
+        [[ -n "$o" ]] || { read -r o <"$prdir/$ro/$rn/${BASH_REMATCH[3]}.hold"; } 2>/dev/null
         if [[ -z "$o" ]]; then
           h=
           { read -r h <"$prdir/$ro/$rn/${BASH_REMATCH[3]}.log"; } 2>/dev/null

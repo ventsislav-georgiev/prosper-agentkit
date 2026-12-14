@@ -153,6 +153,11 @@ piece: you can switch any piece off on the install sheet and keep the rest.
 - `stuckguard-tools`: the `stuckguard` command in the kit's bin folder: runs a build or test command with a hard
   deadline (snapshot, then kill its process group, exit 124) and a quiet detector (exit 75, the command left running).
   See Stuckguard below.
+- `stuckguard-hook`: a `PreToolUse` hook for `Bash` that arms `stuckguard --arm` on a build or test command
+  (prepended as its own statement), with a `4h` backstop deadline; the quiet detector ends real hangs. Every session,
+  subagents included. Needs
+  `stuckguard-tools` and `stuckguard-allow`.
+  See Stuckguard below.
 - `mcpbridge-tools`: the `mcpbridge` command in the kit's bin folder, a stdio MCP server that relays to a remote
   streamable-HTTP MCP server and survives network switches. `mcpbridge <url> [--deadline SECONDS]` (default 120)
   holds each call while the server is unreachable (connection errors, DNS, timeouts, HTTP 404, 502, 503 and 504) and
@@ -300,6 +305,8 @@ piece: you can switch any piece off on the install sheet and keep the rest.
 - `allow-readonly`: 17 allow rules for reading and read-only tools (`git status`, `git diff`, `git log` and similar).
 - `allow-git`: 15 allow rules for local git writes (`git add`, `git commit`, `git switch` and similar) and `gh pr merge`.
 - `allow-build`: 7 allow rules for build and test commands (`swift build`, `swift test`, `go test` and similar).
+- `stuckguard-allow`: 1 allow rule, the one the `stuckguard-hook` piece needs: `stuckguard --arm` from the kit's bin
+  folder (it runs nothing itself). The hook needs this piece, so switching it off switches the hook off too.
 - `allow-network`: 4 allow rules for `curl`, `wget`, `ssh` and `kubectl`.
 
 The four guard hooks are marked `on_error = "deny"`: when Prosper's kit runner cannot run one (bad arguments, `kit.env` missing or unsafe, input over 1 MiB, a failing `.pre` hook, a missing script), the tool call is blocked rather than let through. This needs Prosper 2.175.0-beta.50 or later.
@@ -389,15 +396,28 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   failed.
 - `pr-watch.sh --audit [owner]`: one line per open pull request you authored (under `owner`, or everywhere) that is a
   draft, has changes requested or unresolved threads, is in conflict or red, or has no live watcher (no running
-  `pr-watch.sh <n> <owner/repo>` or `pr-watch.sh <url>`, and no live `--external` registration), with every reason; a CLEAN, green PR owing nothing else reads
-  `green, unmerged, no live watcher` (nothing would merge it); the last line is the count. Exits 0 when
-  nothing is owed, 3 otherwise, 1 when the query failed. It kills nothing.
+  `pr-watch.sh <n> <owner/repo>` or `pr-watch.sh <url>`, and no live `--external` registration; a PR under a live
+  `--hold` reads `held on <project> <question id>` instead), with every reason; a CLEAN, green PR owing nothing else reads
+  `green, unmerged, no live watcher` (nothing would merge it); the last line is the count,
+  `audit: <owed> of <total> open PR(s) owe an action, <h> held`. Exits 0 when nothing is owed, 3 otherwise, 1 when
+  the query failed. It kills nothing.
 - `pr-watch.sh --external <pr-number|url> [owner/repo] --pid <pid>`: registers a watch-only watcher of the PR held by
   the session in `DCH_SESSION`, for a PR it watches by other means (its own script, say, on a repo where it does not
   run `pr-watch.sh`). It writes `pr-watch/<owner>/<repo>/<n>.external` (next to the `--detach` log; written whole,
   then moved) with the session, the pid and that pid's start time (`ps -o lstart=`). `--audit` counts it as a live
   watcher while that pid is alive with the same start time, so a dead or reused pid is ignored and needs no cleanup.
   It merges nothing. Exits 64 without a valid `DCH_SESSION` or a live pid.
+- `pr-watch.sh --hold <pr-number|url> [owner/repo] --oq <project> <question id>`: marks a PR that waits on an
+  operator question in the ledger (an approved PR red only for something the operator must supply, where an armed
+  watch would exit 3 at once). It writes `pr-watch/<owner>/<repo>/<n>.hold` (written whole, then moved) with the
+  session in `DCH_SESSION`, the project and the question id. While `todo.py questions <project> --status OPEN` lists
+  that question, `--audit` reads the PR as `held on <project> <question id>` instead of `no live watcher`. A held PR still prints its line,
+  but it counts as owed only for the author's own actions (a draft, changes requested, unresolved threads, a
+  conflict), never for red or the missing watcher, so a PR red only on the operator's answer owes nothing. Once the
+  question is ruled, dropped or gone, or the ledger cannot be read, the hold is void and the PR reads as unwatched
+  again, so its owner re-arms a watch: a hold never outlives its reason. A live watcher outranks a hold, and arming a watch on the PR (`--detach`, a plain run, `--external`) removes its `.hold`. It merges
+  nothing. Exits 64 without a valid `DCH_SESSION`, project or id, and 1 (nothing written) unless the question is
+  OPEN now. A hold by another session is replaced: the last one wins, and the output names the hold it replaced.
 - `gh-run-watch.sh <run-id> [owner/repo]` or `gh-run-watch.sh --sha <sha> --workflow <name> [owner/repo]`: one
   GitHub Actions run to its end, with each job's result and the failed step names. The `--sha` form waits for the
   run to be created. Without `owner/repo` it uses the current folder's repo, and it refuses to start (exit 2) when
@@ -432,7 +452,8 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   `[SCHEDULE STALE]` or `[SCHEDULE CHANGED]`, pull request URL with each audit reason. Ages, times and thread counts
   are not part of it, so an aging flag is no change, and neither is a flag that was there when it was armed. Every
   session pushes as the same GitHub user, so with a valid `DCH_SESSION` the audit lines are filtered before that, by
-  the PR's owner: the session of its live `--external` registration, else the owner of its `pr-watch` log
+  the PR's owner: the session of its live `--external` registration, else the session of its `--hold` (void or not,
+  so the holder is the one woken when it goes void), else the owner of its `pr-watch` log
   (`<n>.log.owner` or the start line, even after that watch ended). An owner with no live `heartbeat-watch.sh` that
   audits the PR's GitHub owner (none, or that one, as its `[owner]`) counts as none. This session's PR is kept, another
   session's dropped (its own heartbeat wakes on it), and an unowned one kept only by its holder: the first live
@@ -540,7 +561,7 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
 - Switch off any piece you do not want on the install sheet; a piece that needs it goes off with it.
 - Run your own script before or after any hook or tool: put an executable file named `<name>.pre` or `<name>.post` in
   `~/.config/prosper-agentkit/hooks/`. `<name>` is the piece id for a hook or the status line (`killguard-hook`,
-  `removeguard-hook`, `cdguard-hook`, `prodguard-hook`, `compactguard-hook`, `worker-rules-hook`, `prs-hook`, `dch-bridge`) and the command name for a tool (`safekill`,
+  `removeguard-hook`, `cdguard-hook`, `prodguard-hook`, `stuckguard-hook`, `compactguard-hook`, `worker-rules-hook`, `prs-hook`, `dch-bridge`) and the command name for a tool (`safekill`,
   `saferm`, `gcloud`, `aws`, `kubectl`, `terraform`, `tofu`, `todo.py`, `memory.py`, `pr-watch.sh`, `gh-run-watch.sh`, `k8s-deploy-watch.sh`, `heartbeat-watch.sh`, `slack-say.py`, `ctxprobe.sh`, `usage-audit.py`, `spend-report.py`, `stuckguard`, `autologin`,
   `autologin-launchagent`). A `.pre`
   that exits non-zero stops the run (exit 2 blocks the tool call for a hook); a `.post` sees
@@ -643,7 +664,8 @@ is seconds. `--dir` is the folder whose file writes count as activity; it defaul
   `stuckguard` exits with its code (128+N for a signal).
 - Deadline (`--deadline`, default `STUCKGUARD_DEADLINE`, else `30m`): it snapshots every process of the group to
   `<log>.snapshot.txt` (a ps table, then `jstack <pid>` for a `java` process when `jstack` is on `PATH`, else
-  `sample <pid> 3`, else the ps table alone), sends TERM to the group, KILL after 10 s (`STUCKGUARD_GRACE`), prints
+  `sample <pid> 3`, else the ps table alone; all of them share one 60 s limit, `STUCKGUARD_SNAPSHOT_LIMIT`, and one
+  still running then is killed and marked `(timed out)`), sends TERM to the group, KILL after 10 s (`STUCKGUARD_GRACE`), prints
   the last 40 log lines, the snapshot path and the log path, and exits 124.
 - Quiet (`--quiet`, default `STUCKGUARD_QUIET`, else `15m`): no new output, the group gaining under 5% of one core of
   CPU time, and no file written under `--dir` (6 levels deep; `.git` and the kit state folder skipped), all for that
@@ -669,8 +691,54 @@ command. Killing the group still cancels the client's build, but the snapshot mi
 inside such a daemon keeps it busy until the daemon notices the cancel. Run builds that must be snapshotted with
 `--no-daemon` (or the tool's equivalent), and give tests their own per-test timeout as well.
 
-The self-test is `bash tests/stuckguard.test.sh` in the kit's repository (about 90 s; it signals only processes it
-started).
+`stuckguard --arm [--deadline <dur>] [--quiet <dur>] [--dir <path>]` watches the shell that runs it instead of
+running a command, for use as the first statement of a command line: `stuckguard --arm --deadline 20m; ./gradlew test`.
+It runs nothing (any other argument, `--` included, exits 2), refuses (exit 2) unless its parent is `bash`, `zsh` or
+`sh`, starts a detached watcher on that shell and exits 0 at once. The watcher ends when the shell does. It counts as
+activity the CPU time of the shell and its descendants (a ppid walk at each poll), file writes under `--dir` (as
+above), and growth of the shell's stdout when that is a regular file. At the deadline, or after the quiet duration
+with none (`--quiet 0`: never), it writes a snapshot, prints a `DEADLINE` or `STUCK` line with the snapshot path to
+that stdout, and sends TERM to the descendants and then the shell, KILL after the grace. It signals by pid only, only
+while the shell's start time is unchanged, and never itself, pid 1, a `claude` or `dch` process (`dch`, `dch-*`,
+`<n>-master-dch`, `<n>-cand-dch`), or a `node` process whose script (its first non-option argument) is one of those or
+the `claude-code` package's `cli.js`; a `node --test` under a folder whose path holds `claude` or `dch` is not spared.
+The walk stops at a spared process: nothing under it is signalled, and its CPU time does not count as activity. A
+process that left the tree (a daemon that calls setsid, one reparented to pid 1, a Gradle daemon that was already
+running) is not watched, not in the snapshot and not killed. With a `stuckguard.pre` or `stuckguard.post` script (see
+Customise), the kit's runner starts stuckguard as a child of its own `sh`, so `--arm` arms on that short-lived `sh`
+and its watcher exits quietly when it does: the call is not watched.
+
+The `stuckguard-hook` piece arms `stuckguard` on build and test commands on its own, in every session (subagents and
+supervisors alike). A `Bash` call whose command runs `gradlew`, `gradle`, `xcodebuild`, `swift test`,
+`node --test`, `npm`/`pnpm`/`yarn test`, `pytest`, `cargo test`, `go test`, `make test` or `mvn test` at a command
+position (after `;`, `&&`, `|`, `(` or `$(`, past prefixes such as `env`, `time`, `timeout 600` or `NAME=value`) is
+rewritten, through the hook's `updatedInput`, to `<kit bin>/stuckguard --arm --deadline <d> [--dir <path>]; <original>`:
+
+- `<d>` is always `4h`, a backstop. The call's `timeout` and `run_in_background` are not read: a foreground call past
+  its timeout moves to the background and finishes there, so the timeout is no reason to kill a long build. Real
+  hangs end by the quiet detector (15 m with no CPU, output or file writes).
+- `--dir <path>` is the target of a leading `cd <path> &&`, written as the call wrote it. A target holding `$` or a
+  backtick gets no `--dir`, since the arm statement would run its substitution a second time.
+- `<kit bin>` is written `~/...` when the kit lies under your home folder. Claude Code checks each statement of a
+  compound command on its own: the original still meets your own rules (an allow rule for `./gradlew` keeps
+  working), and the arm statement meets the rule the `stuckguard-allow` piece ships (the hook needs that piece),
+  `Bash(~/.config/prosper/kits/<kit id>/bin/stuckguard --arm *)`. Without that piece, or with the kit elsewhere, the
+  arm statement asks for approval like any other command.
+- The other fields of the call (timeout, background, description) stay as they were. The hook sets no permission
+  decision.
+- It passes, unchanged: a command that already names `stuckguard`, a monitor (`*-watch.sh`, `tail -f`, `tail -F`,
+  `tail --follow`), any other command, and any input it cannot parse. It never blocks a call.
+
+Two rules for workers that the kit's worker agents (`agents/worker-*.md`, not the read-only haiku one) carry, and
+that a `worker-rules.md` of your own should carry too (yours replaces the kit's default text whole):
+
+- Test runs carry a per-test timeout (a Gradle `Test` timeout, a JUnit `Timeout` rule, `node --test --test-timeout`,
+  `pytest-timeout`), so one hung test fails instead of stalling the run.
+- Never pipe a long build or test run through a filter or `tail` that can hide all of its output: `tee` it to a log
+  file and read the log.
+
+The self-tests are `bash tests/stuckguard.test.sh` in the kit's repository (about 90 s; it signals only processes it
+started) and `bash tests/stuckguard-hook.test.sh` for the hook.
 
 ### Recommended settings
 

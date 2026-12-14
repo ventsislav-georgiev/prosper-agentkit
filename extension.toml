@@ -3,7 +3,7 @@ id          = "io.github.ventsislav-georgiev.prosper-agentkit"
 name        = "prosper-agentkit"
 title       = "Prosper Agent Kit"
 description = "Guard hooks, safe defaults and named workers for Claude Code."
-version     = "0.4.45"
+version     = "0.4.46"
 author      = "Ventsislav Georgiev"
 license     = "MIT"
 
@@ -168,6 +168,24 @@ dir  = "tools/monitors"
 id   = "stuckguard-tools"
 kind = "tools"
 dir  = "tools/stuckguard"
+
+[[contributes.kit.pieces]]
+id      = "stuckguard-hook"
+kind    = "hook"
+event   = "PreToolUse"
+matcher = "Bash"
+run     = "hooks/stuckguard-hook.sh"
+timeout = 10
+needs   = ["stuckguard-tools", "stuckguard-allow"]
+
+# The one rule the stuckguard-hook's arm statement needs (it runs nothing itself); the hook needs this piece, so
+# switching it off switches the hook off too, never a hook whose every build command asks.
+[[contributes.kit.pieces]]
+id   = "stuckguard-allow"
+kind = "permissions"
+allow = [
+  "Bash(~/.config/prosper/kits/io.github.ventsislav-georgiev.prosper-agentkit/bin/stuckguard --arm *)",
+]
 
 [[contributes.kit.pieces]]
 id   = "slack-tools"
