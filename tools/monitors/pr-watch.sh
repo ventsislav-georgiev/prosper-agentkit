@@ -11,7 +11,8 @@
 #        pr-watch.sh --hold <pr-number|url> [owner/repo] --oq <project> <question id>
 #
 # Exits 0 once merged or closed, 3 when the author owes the next action (named on the last line): new review comments,
-# unresolved threads at the start, a draft, a merge conflict, CI red with a failed step or after the reruns are spent,
+# unresolved threads at the start, a draft, a merge conflict, CI red with a failed step or after the reruns are spent
+# (not while every failed run has a newer attempt queued or running: that rerun decides),
 # a job GitHub cancelled (no newer run) still cancelled after the reruns, UNSTABLE with nothing pending, and, when green, a risk:medium PR with no Rollback heading. A green high-risk PR (label risk:high, or a file under a
 # migration(s)/, migrate/, prod/ or production/ folder) is never merged or armed: one "ask the operator:" line
 # names the checklist, merging stays off, and the watch goes on until the operator merges or closes it (exit 0).
@@ -73,6 +74,35 @@ live_watchers() {
       break }}'
 }
 
+usage() {
+  echo "usage: ${0##*/} <pr-number|url> [owner/repo] [local-repo-dir] | --detach <pr> [owner/repo] [dir] | --follow <log|pr> | --threads <pr> | --audit [owner] | --external <pr> [owner/repo] --pid <pid> | --hold <pr> [owner/repo] --oq <project> <question id>"
+}
+
+# A PR is its number or its url; anything else (a mistyped option) would be watched as a PR forever.
+valid_pr() { [[ "${1:-}" =~ ^[0-9]+$ || "${1:-}" =~ ^https?://[^/]+/[^/]+/[^/]+/pull/[0-9]+/?$ ]]; }
+
+# A red whose failed run has a newer attempt queued or running is not final: the rerun's result decides. Each failed
+# CI check (the job links rerun_failed reruns) needs its run's latest attempt newer than the job's and not completed; one
+# failure without such a rerun keeps the red terminal, and a cancelled rerun is completed.
+# 0: a rerun is pending for every failure; 1: not; 2: a job or run could not be read (the caller keeps its last verdict).
+rerun_pending() {
+  local repo="$1" url job run ja ra st n=0
+  while IFS= read -r url; do
+    [[ "$url" == */actions/runs/*/job/* ]] || return 1
+    job="${url##*/job/}"
+    job="${job%%[!0-9]*}"
+    run="${url##*/runs/}"
+    run="${run%%/*}"
+    ja=$(gh api "repos/$repo/actions/jobs/$job" 2>/dev/null | jq -r '.run_attempt // empty' 2>/dev/null)
+    read -r ra st < <(gh run view "$run" -R "$repo" --json attempt,status,conclusion 2>/dev/null |
+      jq -r '"\(.attempt) \(.status)"' 2>/dev/null)
+    [[ "$ja" =~ ^[0-9]+$ && "${ra:-}" =~ ^[0-9]+$ ]] || return 2
+    [[ $ra -gt $ja && "$st" =~ ^(queued|in_progress|waiting|pending|requested)$ ]] || return 1
+    n=$((n + 1))
+  done < <(jq -r '.[]|select(.bucket=="fail")|select(.name|test("^(ai-)?review / ")|not)|.link // ""' <<<"$2" 2>/dev/null)
+  [[ $n -gt 0 ]]
+}
+
 audit() {
   local owner="${1:-}" rows live url repo num reasons green held auth owed=0 nheld=0 total=0
   # One batched GraphQL search: every state the audit reads rides on the search nodes. Ten per page: with each node's
@@ -98,6 +128,11 @@ audit() {
     # operator's answer clears.
     held='' auth=''
     [[ ", $reasons," =~ ,\ (draft|CHANGES_REQUESTED|DIRTY|[0-9]+\ unresolved\ thread\(s\)), ]] && auth=1
+    # A red being rerun is not owed: nothing to do but wait. Red is always the last reason.
+    if [[ "$reasons" == red || "$reasons" == *", red" ]] &&
+      rerun_pending "$repo" "$(gh pr checks "$num" -R "$repo" --json name,bucket,link 2>/dev/null)"; then
+      reasons="${reasons%red}rerun pending"
+    fi
     if ! grep -qxF "$repo#$num" <<<"$live" && [[ -z "$(ext_session "$(watch_log "$repo" "$num")")" ]]; then
       held=$(hold_on "$(watch_log "$repo" "$num")")
       if [[ -n "$held" ]]; then reasons="${reasons:+$reasons, }held on $held"
@@ -108,7 +143,7 @@ audit() {
     if [[ -n "$held" ]]; then
       nheld=$((nheld + 1))
       [[ -n "$auth" ]] && owed=$((owed + 1))
-    else
+    elif [[ "$reasons" != "rerun pending" ]]; then
       owed=$((owed + 1))
     fi
     echo "$url  $reasons"
@@ -409,6 +444,14 @@ follow() {
   done
 }
 
+if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
+  usage
+  exit 0
+fi
+if [[ "${1:-}" == --detach ]] && ! valid_pr "${2:-}"; then
+  usage >&2
+  exit 64
+fi
 if [[ "${1:-}" == --follow ]]; then
   shift
   follow "$@"
@@ -439,8 +482,10 @@ if [[ "${1:-}" == --hold ]]; then
   exit
 fi
 
-if [[ $# -lt 1 ]]; then
-  echo "usage: ${0##*/} <pr-number|url> [owner/repo] [local-repo-dir] | --detach <pr> [owner/repo] [dir] | --follow <log|pr> | --threads <pr> | --audit [owner] | --external <pr> [owner/repo] --pid <pid> | --hold <pr> [owner/repo] --oq <project> <question id>" >&2
+# An unknown option or a PR that is neither a number nor a url: usage, before any gh call.
+# PR_WATCH_NO_LOOP (tests source the functions) skips the check: sourced bare, $1 is the caller's own argument.
+if [[ $# -lt 1 ]] || { [[ -z "${PR_WATCH_NO_LOOP:-}" ]] && ! valid_pr "$1"; }; then
+  usage >&2
   exit 64
 fi
 PR="$1"
@@ -918,6 +963,7 @@ waiting=0
 was_ready=0
 updated_sha=""
 ci_red_seen=""
+rerun_seen=""
 review_missing_seen=""
 prev_unresolved=0
 cr_author="-"
@@ -1111,7 +1157,22 @@ while true; do
   # A push or a new review round takes it out of ready, so the next green is announced again.
   was_ready=0
 
-  if [[ -n "$bad" ]] && infra_failure; then
+  # A red whose failed runs are being rerun waits for the rerun; an unreadable lookup keeps the last verdict on this red.
+  rerun_wait=""
+  if [[ -n "$ci_bad" ]]; then
+    rerun_pending "$REPO" "$checks"
+    case $? in
+      0) rerun_wait=1 ;;
+      2) [[ "$rerun_seen" == "$ci_bad@$sha" ]] && rerun_wait=1 ;;
+      *) rerun_seen="" ;;
+    esac
+  fi
+  if [[ -n "$rerun_wait" ]]; then
+    if [[ "$rerun_seen" != "$ci_bad@$sha" ]]; then
+      rerun_seen="$ci_bad@$sha"
+      log "rerun pending on ${sha:0:10}: $ci_bad — a newer attempt is queued or running; still watching, its result decides"
+    fi
+  elif [[ -n "$bad" ]] && infra_failure; then
     heal "infrastructure failure (a job failed with no failed step)"
   elif [[ -n "$ci_bad" ]]; then
     # A failed step is the code's own failure: no rerun fixes it.

@@ -3,7 +3,7 @@ id          = "io.github.ventsislav-georgiev.prosper-agentkit"
 name        = "prosper-agentkit"
 title       = "Prosper Agent Kit"
 description = "Guard hooks, safe defaults and named workers for Claude Code."
-version     = "0.4.46"
+version     = "0.4.47"
 author      = "Ventsislav Georgiev"
 license     = "MIT"
 
@@ -177,6 +177,15 @@ matcher = "Bash"
 run     = "hooks/stuckguard-hook.sh"
 timeout = 10
 needs   = ["stuckguard-tools", "stuckguard-allow"]
+
+# A call budget for worker-* subagents: a reminder to hand off from call 60, a deny (but the handoff) from call 80.
+[[contributes.kit.pieces]]
+id      = "callbudget-hook"
+kind    = "hook"
+event   = "PreToolUse"
+matcher = "*"
+run     = "hooks/callbudget.sh"
+timeout = 10
 
 # The one rule the stuckguard-hook's arm statement needs (it runs nothing itself); the hook needs this piece, so
 # switching it off switches the hook off too, never a hook whose every build command asks.

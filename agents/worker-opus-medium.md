@@ -42,6 +42,7 @@ Operator rules. You run without the CLAUDE.md files; these are the parts of them
   - Run what CI runs (the full suite, the type-check from every root that imports your change, lint), not a narrower
     subset, and paste the counts.
 - Deliverable: write the full result to a file, section by section as you go. The report back is the verdict, that file's path, and only the evidence a review needs to start.
+- Name the deliverable file so its basename holds `deliverable` (for example `<project>-<id>-deliverable.md`); when the prompt names a file without it, use that name with `-deliverable` added.
 - Stay short: past about 60 tool calls with work still left, write what is done, what remains and what you learned to the deliverable file and report `HANDOFF` with its path.
 - Shell: call binaries by absolute path, except the cloud CLIs (`gcloud`, `aws`, `kubectl`, `terraform`, `tofu`): run those by their guarded copies, `$KIT_BIN/<tool>` (by name while the kit's prodguard-tools piece is off), never by the real binary's path. Prefer `fd`, `rg`, `sd`, `jq` and `ast-grep` over `find`, `grep -r` and `sed -i`.
 - Quoting: pass multi-line or quoted text (PR and issue bodies, ledger notes, commit messages) through a file:

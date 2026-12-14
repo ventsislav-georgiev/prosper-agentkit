@@ -158,6 +158,9 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   subagents included. Needs
   `stuckguard-tools` and `stuckguard-allow`.
   See Stuckguard below.
+- `callbudget-hook`: a `PreToolUse` hook for every tool that counts each `worker-*` subagent's tool calls, reminds it
+  to hand off from call 60 and denies all but the handoff from call 80. The main session is never counted. See Call
+  budget below.
 - `mcpbridge-tools`: the `mcpbridge` command in the kit's bin folder, a stdio MCP server that relays to a remote
   streamable-HTTP MCP server and survives network switches. `mcpbridge <url> [--deadline SECONDS]` (default 120)
   holds each call while the server is unreachable (connection errors, DNS, timeouts, HTTP 404, 502, 503 and 504) and
@@ -341,7 +344,9 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   when the pull request is merged or closed, and 3 when only the author can move it, with the next action on the last
   line (an exit over threads first lists every unresolved thread: id, `path:line`, opener, first line): new review
   comments on an unresolved thread, unresolved threads already open when the watch starts, a draft,
-  a merge conflict, CI red with a failed step or after its reruns are spent, changes requested, an approved green
+  a merge conflict, CI red with a failed step or after its reruns are spent (a red whose every failed run has a newer
+  attempt queued or running is pending: it logs `rerun pending` once and the rerun's result decides; a cancelled
+  rerun is red, and an unreadable lookup keeps the last verdict), changes requested, an approved green
   head still BLOCKED (a missed thread). With `ai_reviewer` set it also exits 3 when the bot reviewed clean without
   approving (over its auto-approve size), refused the pull request as too large (`ai_bounce_marker`), or left a
   CHANGES_REQUESTED on an older head. A pending check waiting on a CODEOWNERS team is named once and watched on. A
@@ -356,7 +361,8 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   request's own must register too), or from the watch's first sight of the head while it has none, so a restarted
   watch does not wait again. MERGED or CLOSED ends the watch with 0 before any other exit, comments that land with
   the merge included. After an `unreadable for Nm` line, the first good read logs `readable again after Nm
-  unreadable:` with the state.
+  unreadable:` with the state. `-h`/`--help` prints the usage and exits 0; an unknown option or a PR that is neither
+  a number nor a PR url exits 64 with the usage on stderr, before any `gh` call.
 - `pr-watch.sh --detach <pr-number|url> [owner/repo] [local-repo-dir]`: the same watch started in its own session
   (nohup, setsid, stdin from `/dev/null`), so it outlives the shell, the Monitor and the session that started it. It
   appends to `$KIT_STATE_DIR/pr-watch/<owner>/<repo>/<n>.log` (folder 0700; without `KIT_STATE_DIR`,
@@ -398,7 +404,8 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   draft, has changes requested or unresolved threads, is in conflict or red, or has no live watcher (no running
   `pr-watch.sh <n> <owner/repo>` or `pr-watch.sh <url>`, and no live `--external` registration; a PR under a live
   `--hold` reads `held on <project> <question id>` instead), with every reason; a CLEAN, green PR owing nothing else reads
-  `green, unmerged, no live watcher` (nothing would merge it); the last line is the count,
+  `green, unmerged, no live watcher` (nothing would merge it); a red being rerun reads `rerun pending`, not owed on
+  its own (the watcher still is); the last line is the count,
   `audit: <owed> of <total> open PR(s) owe an action, <h> held`. Exits 0 when nothing is owed, 3 otherwise, 1 when
   the query failed. It kills nothing.
 - `pr-watch.sh --external <pr-number|url> [owner/repo] --pid <pid>`: registers a watch-only watcher of the PR held by
@@ -561,7 +568,7 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
 - Switch off any piece you do not want on the install sheet; a piece that needs it goes off with it.
 - Run your own script before or after any hook or tool: put an executable file named `<name>.pre` or `<name>.post` in
   `~/.config/prosper-agentkit/hooks/`. `<name>` is the piece id for a hook or the status line (`killguard-hook`,
-  `removeguard-hook`, `cdguard-hook`, `prodguard-hook`, `stuckguard-hook`, `compactguard-hook`, `worker-rules-hook`, `prs-hook`, `dch-bridge`) and the command name for a tool (`safekill`,
+  `removeguard-hook`, `cdguard-hook`, `prodguard-hook`, `stuckguard-hook`, `callbudget-hook`, `compactguard-hook`, `worker-rules-hook`, `prs-hook`, `dch-bridge`) and the command name for a tool (`safekill`,
   `saferm`, `gcloud`, `aws`, `kubectl`, `terraform`, `tofu`, `todo.py`, `memory.py`, `pr-watch.sh`, `gh-run-watch.sh`, `k8s-deploy-watch.sh`, `heartbeat-watch.sh`, `slack-say.py`, `ctxprobe.sh`, `usage-audit.py`, `spend-report.py`, `stuckguard`, `autologin`,
   `autologin-launchagent`). A `.pre`
   that exits non-zero stops the run (exit 2 blocks the tool call for a hook); a `.post` sees
@@ -660,11 +667,14 @@ argument (run through `bash -c`). `<dur>` is a whole number with an optional uni
 is seconds. `--dir` is the folder whose file writes count as activity; it defaults to the current folder.
 
 - The command runs in its own process group. Its stdout and stderr, combined, pass through and are teed to a log in
-  `<kit state>/stuckguard/` (`KIT_STATE_DIR`, else `~/.local/share/prosper-agentkit`). When it ends on its own,
-  `stuckguard` exits with its code (128+N for a signal).
+  `<kit state>/stuckguard/` (`KIT_STATE_DIR`, else `~/.local/share/prosper-agentkit`). That folder is 0700 (an older
+  one is fixed on start) and its files 0600, since build output can carry tokens. Each start removes files there older
+  than 7 days whose owner pid (in the file name) is not alive, looking at the 500 oldest names at most. When the
+  command ends on its own, `stuckguard` exits with its code (128+N for a signal).
 - Deadline (`--deadline`, default `STUCKGUARD_DEADLINE`, else `30m`): it snapshots every process of the group to
   `<log>.snapshot.txt` (a ps table, then `jstack <pid>` for a `java` process when `jstack` is on `PATH`, else
-  `sample <pid> 3`, else the ps table alone; all of them share one 60 s limit, `STUCKGUARD_SNAPSHOT_LIMIT`, and one
+  `sample <pid> 3`, else the ps table alone; at most 8 of these, the group leader first, then the processes with the
+  most CPU time, and the snapshot notes how many were not sampled; all of them share one 60 s limit, `STUCKGUARD_SNAPSHOT_LIMIT`, and one
   still running then is killed and marked `(timed out)`), sends TERM to the group, KILL after 10 s (`STUCKGUARD_GRACE`), prints
   the last 40 log lines, the snapshot path and the log path, and exits 124.
 - Quiet (`--quiet`, default `STUCKGUARD_QUIET`, else `15m`): no new output, the group gaining under 5% of one core of
@@ -678,8 +688,10 @@ is seconds. `--dir` is the folder whose file writes count as activity; it defaul
   still kill it), leaves the command running and exits 75, so a caller waiting on a background call is woken. A
   detached enforcer (its own session, immune to hangup) takes over the rest: it keeps teeing the output to the log
   and, at the deadline, snapshots and kills the group, but only when that process group still exists and its leader,
-  when alive, is the process `stuckguard` started. It leaves as soon as the group is gone.
-- TERM, INT or HUP sent to `stuckguard` itself sends TERM to the group and exits 128+N. Known limit: KILL cannot be
+  when alive, is the process `stuckguard` started. It leaves once two reads in a row find the group gone (one failed
+  `ps` is not enough), writing an end line to the log.
+- TERM, INT or HUP sent to `stuckguard` itself, from just before the command starts, sends TERM to the group and
+  exits 128+N. Known limit: KILL cannot be
   caught, so a KILL sent to `stuckguard` before a STUCK exit leaves the group running (it is its own session) with no
   enforcer and no deadline.
 - It measures the group every 5 s (`STUCKGUARD_POLL`). A bad duration, a `--dir` that is not a folder or no command
@@ -739,6 +751,35 @@ that a `worker-rules.md` of your own should carry too (yours replaces the kit's 
 
 The self-tests are `bash tests/stuckguard.test.sh` in the kit's repository (about 90 s; it signals only processes it
 started) and `bash tests/stuckguard-hook.test.sh` for the hook.
+
+### Call budget
+
+A worker's cost grows with the square of its length (every call re-reads the whole context), so a long worker should
+write what it has and hand off rather than run on. The `callbudget-hook` piece enforces that for subagents whose
+`agent_type` is `worker-*` (a `plugin:worker-*` name counts too). Claude Code adds `agent_id` and `agent_type` to a
+hook's input only for a subagent's calls; the main session's calls lack them and are never counted or limited, and
+other subagent types (`Explore`, `general-purpose`, ...) are left alone.
+
+- Each call of a worker increments its count in `<kit state>/callbudget/<agent_id>` (`KIT_STATE_DIR`, else
+  `~/.local/share/prosper-agentkit`; folder 0700) under an exclusive lock, so parallel calls count exactly. A new
+  worker's first call deletes count files older than 2 days.
+- From call `CALLBUDGET_REMIND` (default 60) every call gets an `additionalContext` reminder: write the HANDOFF
+  (what is done, what remains, what was learned) to the deliverable file and report now.
+- From call `CALLBUDGET_DENY` (default 80) every call is denied, with a reason naming the HANDOFF step, except a
+  `Write` or `Edit` whose `file_path` file name holds `deliverable` or `handoff` (any case), a `Bash` call that is
+  one simple command running `todo.py` (no `;`, `&&`, `|`, redirects, backticks or `$(...)` other than a
+  `"$(cat <file>)"` argument; leading `NAME=value` words allowed), for the handoff's ledger round, and
+  `SubagentHandback`, the subagent's report.
+- The budget is cooperative, not a security boundary: a `NAME=value` prefix, a self-made `todo.py` or a source file named `*handoff*` can get past it. It bounds cost for well-behaved workers only.
+- A worker resumed with SendMessage keeps its `agent_id` and so its count: past the deny threshold it can only hand
+  off. Dispatch a fresh worker for the remaining work rather than resuming a spent one.
+- A threshold that is not a positive whole number falls back to its default. Any parse failure, an unreadable count
+  file or an `agent_id` that is not a plain name allows the call; a corrupt count starts over at 1.
+
+Rollback: `touch <kit state>/callbudget/OFF` (takes effect on the next tool call, in every session), then switch the
+callbudget-hook piece off for new sessions.
+
+The self-test is `bash tests/callbudget.test.sh` in the kit's repository (state in a `mktemp -d` folder).
 
 ### Recommended settings
 

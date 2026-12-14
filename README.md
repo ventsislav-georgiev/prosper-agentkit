@@ -284,6 +284,7 @@ Everything reads only.
 | `deny-system`, `deny-secrets`, `ask-destructive-gh`, `allow-readonly`, `allow-git`, `allow-build`, `allow-network` | permission rules in `~/.claude/settings.json`; rules you already have stay |
 | `guard-examples` | example config files for the guards and recommended settings |
 | `stuckguard-tools`, `-hook`, `-allow` | `stuckguard`, which runs a build or test command with a hard deadline and wakes its caller when the command goes quiet, a hook that arms it on build and test commands, and the allow rule for that arm statement |
+| `callbudget-hook` | a hook that reminds a `worker-*` subagent to hand off from its 60th tool call and denies all but the handoff from its 80th |
 | `slack-tools` | `slack-say.py` |
 | `prosper-rules` | how to use `ProsperApp ctl` |
 | `mcpbridge-tools` | `mcpbridge`, a stdio MCP server that keeps a remote MCP server's calls alive across network switches |

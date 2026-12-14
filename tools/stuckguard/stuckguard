@@ -15,12 +15,13 @@ STUCKGUARD_SNAPSHOT_LIMIT (default 60, seconds) is the one limit all snapshot jo
 
 The command runs in its own process group (a new session). Its stdout and stderr, combined, pass through and are
 teed to a log in <kit state>/stuckguard/ (KIT_STATE_DIR, else $XDG_DATA_HOME or ~/.local/share, then
-prosper-agentkit).
+prosper-agentkit; the folder 0700, its files 0600, since build output can carry tokens). Each start removes files there
+older than 7 days whose owner pid (in the file name) is not alive, at most the 500 oldest names per start.
 
 - Exits with the command's own code (128+N for a signal) when it ends on its own.
 - Deadline: snapshots every process of the group (jstack for a java process when jstack is on PATH, else macOS
-  `sample <pid> 3`, else ps alone; a job still running at the shared limit is killed and marked "(timed out)") to
-  <log>.snapshot.txt, sends TERM to the group, KILL after the grace, prints the
+  `sample <pid> 3`, else ps alone; at most 8 jobs, the leader and the most CPU time first, the rest counted as not
+  sampled; a job still running at the shared limit is killed and marked "(timed out)") to <log>.snapshot.txt, sends TERM to the group, KILL after the grace, prints the
   last 40 log lines, the snapshot path and the log path, and exits 124.
 - Quiet: no new output AND the group gained under 5% of one core of CPU time AND no file written under --dir
   (6 levels deep, .git and the kit state folder skipped; a scan that times out counts as a write) for the quiet
@@ -30,6 +31,7 @@ prosper-agentkit).
   remaining deadline to a detached enforcer and exits 75, so a caller that waits on it in the background is woken.
   The enforcer (its own session, SIGHUP ignored) keeps teeing the output to the log and, at the deadline, snapshots
   and kills the group only when that process group still exists and its leader, if alive, is the one started here.
+  It leaves once two reads in a row find the group gone (one failed ps read is not enough), logging an end line.
 - TERM, INT or HUP to stuckguard itself sends TERM to the group and exits 128+N. KILL cannot be caught: the group,
   in its own session, keeps running with no deadline.
 
@@ -62,6 +64,59 @@ import time
 CPU_MIN = 0.05  # the share of one core per poll that counts as working
 DEPTH = 6
 TAIL = 40
+SAMPLE_MAX = 8  # snapshot jobs per snapshot: the parent and the processes with the most CPU time
+PRUNE_AGE = 7 * 86400  # state files older than this are removed on start, unless their owner is alive
+PRUNE_MAX = 500  # state entries examined per start, oldest first
+OWNER = re.compile(r"\d{8}-\d{6}-(?:arm-)?(\d+)\.")  # <time>-<pid>.<ext> or <time>-arm-<shell pid>.<ext>
+
+
+def wopen(path, mode="w"):
+    """open() for a state file, created 0600: logs and snapshots can carry tokens from build output."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if "a" in mode else os.O_TRUNC)
+    fd = os.open(path, flags, 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, mode)
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # it exists, owned by another user
+    return True
+
+
+def prune(d):
+    """Remove state files (logs, snapshots, stamps, .arm files) older than PRUNE_AGE whose owner pid (in the name) is
+    not alive. Bounded: the PRUNE_MAX oldest names. Files of another shape, folders and symlinks are left alone."""
+    try:
+        names = sorted(n for n in os.listdir(d) if OWNER.match(n))[:PRUNE_MAX]
+    except OSError:
+        return
+    old = time.time() - PRUNE_AGE
+    for n in names:
+        p = os.path.join(d, n)
+        try:
+            st = os.lstat(p)
+            if stat.S_ISREG(st.st_mode) and st.st_mtime < old and not pid_alive(int(OWNER.match(n).group(1))):
+                os.unlink(p)
+        except OSError:
+            pass
+
+
+def tail_lines(path, n, block=65536):
+    """The last n lines of path, read backwards from its end in blocks (a build log can be large)."""
+    with open(path, "rb") as f:
+        pos = f.seek(0, os.SEEK_END)
+        buf = b""
+        while pos > 0 and buf.count(b"\n") <= n:
+            step = min(block, pos)
+            pos -= step
+            f.seek(pos)
+            buf = f.read(step) + buf
+    return buf.splitlines()[-n:]
 
 
 def die(msg):
@@ -81,7 +136,9 @@ def state_dir():
     base = os.environ.get("KIT_STATE_DIR") or os.path.join(
         os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "prosper-agentkit")
     d = os.path.join(base, "stuckguard")
-    os.makedirs(d, exist_ok=True)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)  # a folder made before 0.4.47 was 0755
+    prune(d)
     return d
 
 
@@ -178,7 +235,13 @@ def snapshot(pgid, path, command, procs=None, head=None):
     """ps, then jstack or sample, of procs (default: the process group pgid) into path; returns their pids."""
     procs = group(pgid) if procs is None else procs
     pids = [p[0] for p in procs]
-    with open(path, "w") as f:
+    # at most SAMPLE_MAX jobs: the parent (the group leader, or the armed shell listed first) and the busiest others
+    root = pgid or (pids[0] if pids else None)
+    others = sorted((p for p in procs if p[0] != root), key=lambda p: -p[1])
+    picked = [p for p in procs if p[0] == root][:1] + others
+    skipped = max(0, len(picked) - SAMPLE_MAX)
+    picked = picked[:SAMPLE_MAX]
+    with wopen(path) as f:
         f.write("stuckguard snapshot %s\n%s\n\n" % (time.strftime("%Y-%m-%d %H:%M:%S"),
                                                   head or "command: %s\npgid: %d" % (command, pgid)))
         if pids:
@@ -186,7 +249,10 @@ def snapshot(pgid, path, command, procs=None, head=None):
                                     ",".join(map(str, pids))], capture_output=True, text=True).stdout)
         jstack, sample = shutil.which("jstack"), shutil.which("sample")
         jobs = []
-        for pid, _, comm, *_ in procs:
+        if skipped:
+            f.write("\n(%d of %d processes not sampled: at most %d, the parent and the most CPU time first)\n"
+                    % (skipped, len(procs), SAMPLE_MAX))
+        for pid, _, comm, *_ in picked:
             if os.path.basename(comm) == "java" and jstack:
                 cmd, out = [jstack, str(pid)], None
             elif sample:
@@ -196,7 +262,7 @@ def snapshot(pgid, path, command, procs=None, head=None):
                 continue
             # its output goes to a file, not a pipe: a killed sampler's child could hold a pipe open
             text_file = "%s.%d.out" % (path, pid)
-            with open(text_file, "w") as tf:
+            with wopen(text_file) as tf:
                 jobs.append((pid, cmd, out, text_file, subprocess.Popen(cmd, stdout=tf, stderr=subprocess.STDOUT,
                                                                         stdin=subprocess.DEVNULL)))
         # one limit shared by every job (checked by main), so n hung samplers cannot delay the kill n times
@@ -253,15 +319,22 @@ def enforce(argv):
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     eof = False
     next_check = 0.0
-    with open(log, "ab") as lf:
+    misses = 0  # consecutive checks that found the group gone: one failed ps read must not end the watch
+    ended = "\nstuckguard: the process group %d ended on its own; the enforcer is done\n" % pgid
+    with wopen(log, "ab") as lf:
         while True:
             now = time.time()
             if now >= deadline:
                 break
             if now >= next_check:
-                if not alive_same(pgid, leader_start):
-                    return 0
-                next_check = now + poll
+                if alive_same(pgid, leader_start):
+                    misses = 0
+                else:
+                    misses += 1
+                    if misses >= 2:
+                        lf.write(ended.encode())
+                        return 0
+                next_check = now + (min(poll, 1) if misses else poll)
             wait = max(0.0, min(next_check, deadline) - now)
             if eof:
                 time.sleep(wait)
@@ -275,7 +348,10 @@ def enforce(argv):
                     lf.write(data)
                     lf.flush()
         if not alive_same(pgid, leader_start):
-            return 0
+            time.sleep(1)  # read again: one failed ps read must not skip the kill
+            if not alive_same(pgid, leader_start):
+                lf.write(ended.encode())
+                return 0
         snapshot(pgid, snap, command)
         kill_group(pgid, grace)
         lf.write(("\nstuckguard: DEADLINE: the enforcer killed process group %d; snapshot %s\n" % (pgid, snap)).encode())
@@ -363,11 +439,12 @@ def watch(shell, shell_start, deadline, quiet, top, wdir, poll, grace, scan, sca
     except OSError:
         out_file, size = False, 0
     stamp = base + ".stamp"
-    open(stamp, "w").close()
+    wopen(stamp).close()
     start = time.monotonic()
     deadline_at = start + deadline
     last_act, last_poll, next_poll, next_scan = start, start, start + poll, start + scan
     last_cpu = sum(p[1] for p in tree(shell))
+    empty = False  # the last start-time read came back empty (a failed ps): one more is needed to leave
     while True:
         time.sleep(min(0.5, poll))
         try:
@@ -380,8 +457,13 @@ def watch(shell, shell_start, deadline, quiet, top, wdir, poll, grace, scan, sca
         if now < next_poll:
             continue
         next_poll = now + poll
-        if lstart(shell) != shell_start:
-            return 0
+        started = lstart(shell)
+        if started != shell_start:
+            if started or empty:
+                return 0
+            empty, next_poll = True, now + min(poll, 1)
+            continue
+        empty = False
         procs = tree(shell)
         if now >= deadline_at:
             kind, why = "DEADLINE", "still running after %ds" % deadline
@@ -452,12 +534,13 @@ def arm(deadline, quiet, wdir, poll, grace, scan, scan_limit):
             os._exit(0)
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # TERM to the watcher still runs the cleanup below
         null = os.open(os.devnull, os.O_RDWR)
         os.dup2(null, 0)
         os.dup2(null, 2)
         os.chdir("/")
         me = os.getpid()
-        with open(base + ".arm", "w") as f:
+        with wopen(base + ".arm") as f:
             f.write("watcher %d %s\nshell %d %s\ndeadline %ds quiet %ds dir %s\n"
                     % (me, lstart(me), shell, shell_start, deadline, quiet, top or "-"))
         try:
@@ -536,24 +619,45 @@ def main():
     base = os.path.join(sd, "%s-%d" % (time.strftime("%Y%m%d-%H%M%S"), os.getpid()))
     log, snap, stamp = base + ".log", base + ".snapshot.txt", base + ".stamp"
     top = watched(wdir)
-    open(stamp, "w").close()
+    wopen(stamp).close()
+    try:
+        return wrap(argv, command, deadline, quiet, poll, grace, scan, scan_limit, wdir, top, sd, log, snap, stamp)
+    finally:
+        try:
+            os.unlink(stamp)
+        except OSError:
+            pass
 
-    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-    pgid = proc.pid
-    leader_start = lstart(pgid)
+
+def wrap(argv, command, deadline, quiet, poll, grace, scan, scan_limit, wdir, top, sd, log, snap, stamp):
+    started, pending = [], []  # the group's pgid once started; a signal that came before it
 
     def on_signal(sig, _frame):
+        if not started:
+            pending.append(sig)  # acted on as soon as the group exists
+            return
         try:
-            os.killpg(pgid, signal.SIGTERM)
+            os.killpg(started[0], signal.SIGTERM)
         except ProcessLookupError:
+            pass
+        try:
+            os.unlink(stamp)
+        except OSError:
             pass
         os._exit(128 + sig)
 
+    # installed before the command starts, so a TERM in between cannot leave the group unguarded
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(s, on_signal)
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    pgid = proc.pid
+    started.append(pgid)
+    if pending:
+        on_signal(pending[0], None)
+    leader_start = lstart(pgid)
 
     fd = proc.stdout.fileno()
-    lf = open(log, "ab")
+    lf = wopen(log, "ab")
     out_ok = True
 
     def emit(data):
@@ -612,13 +716,11 @@ def main():
             kill_group(pgid, grace, reap=proc.poll)
             drain(1.0)
             lf.flush()
-            with open(log, "rb") as f:
-                tail = f.read().splitlines()[-TAIL:]
+            tail = tail_lines(log, TAIL)
             say("\nstuckguard: DEADLINE: still running after %ds; killed process group %d (pids %s).\n"
                 "stuckguard: last %d lines of the log:\n" % (deadline, pgid, " ".join(map(str, pids)) or "-", TAIL))
             say("".join(l.decode(errors="replace") + "\n" for l in tail))
             say("stuckguard: snapshot %s\nstuckguard: log %s\n" % (snap, log))
-            os.unlink(stamp)
             return 124
         procs = group(pgid)
         cpu = sum(p[1] for p in procs)
@@ -649,10 +751,8 @@ def main():
                 "kill -TERM -- -%d\n"
                 "stuckguard: a detached enforcer kills the group at %s (the deadline) unless it ends first.\n"
                 % (files, quiet, pgid, pids, log, pgid, when))
-            os.unlink(stamp)
             return 75
     drain(0.0)
-    os.unlink(stamp)
     rc = proc.returncode
     return 128 - rc if rc < 0 else rc
 
