@@ -1,0 +1,393 @@
+#!/bin/sh
+''''exec "${0%"${0##*/}"}../../lib/python3" "$0" "$@" # ''' # sh runs this line (lib/python3 picks the interpreter); Python reads a string
+__doc__ = """stuckguard: run a build or test command with a hard deadline and a quiet (stuck) detector.
+
+usage: stuckguard [--deadline <dur>] [--quiet <dur>] [--dir <path>] [--] <command> [args...]
+       stuckguard [--deadline <dur>] [--quiet <dur>] [--dir <path>] '<shell command line>'   (one argument: bash -c)
+
+<dur> is a whole number with an optional unit: 90s, 30m, 2h (a bare number is seconds). Defaults come from the
+environment, else 30m and 15m: STUCKGUARD_DEADLINE, STUCKGUARD_QUIET. --dir is the folder whose file writes count as
+activity (default: the current folder). STUCKGUARD_POLL (default 5, seconds) is how often the group is measured;
+STUCKGUARD_SCAN (default 60, seconds) how often at most the folder is scanned, a scan stopping after
+STUCKGUARD_SCAN_TIMEOUT (default 20, seconds); STUCKGUARD_GRACE (default 10, seconds) is the wait between TERM and KILL.
+
+The command runs in its own process group (a new session). Its stdout and stderr, combined, pass through and are
+teed to a log in <kit state>/stuckguard/ (KIT_STATE_DIR, else $XDG_DATA_HOME or ~/.local/share, then
+prosper-agentkit).
+
+- Exits with the command's own code (128+N for a signal) when it ends on its own.
+- Deadline: snapshots every process of the group (jstack for a java process when jstack is on PATH, else macOS
+  `sample <pid> 3`, else ps alone) to <log>.snapshot.txt, sends TERM to the group, KILL after the grace, prints the
+  last 40 log lines, the snapshot path and the log path, and exits 124.
+- Quiet: no new output AND the group gained under 5% of one core of CPU time AND no file written under --dir
+  (6 levels deep, .git and the kit state folder skipped; a scan that times out counts as a write) for the quiet
+  duration. When --dir is /, the home folder or above it, file writes are not watched (other programs write there
+  all the time): output and CPU only, and the STUCK notice says so. It prints a STUCK
+  notice (pgid, pids, log path, the time the deadline will still kill it), leaves the group running, hands the
+  remaining deadline to a detached enforcer and exits 75, so a caller that waits on it in the background is woken.
+  The enforcer (its own session, SIGHUP ignored) keeps teeing the output to the log and, at the deadline, snapshots
+  and kills the group only when that process group still exists and its leader, if alive, is the one started here.
+- TERM, INT or HUP to stuckguard itself sends TERM to the group and exits 128+N. KILL cannot be caught: the group,
+  in its own session, keeps running with no deadline.
+
+It signals only its own process group, by pgid, never by name or pattern. A process that leaves the group (a daemon
+that calls setsid, or a Gradle daemon that was already running and runs the tests in its own JVM) is outside it:
+killing the group still cancels the client's build, but the snapshot misses that process.
+"""
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+CPU_MIN = 0.05  # the share of one core per poll that counts as working
+DEPTH = 6
+TAIL = 40
+
+
+def die(msg):
+    print("stuckguard: " + msg, file=sys.stderr)
+    print(__doc__.split("\n\n")[1], file=sys.stderr)
+    sys.exit(2)
+
+
+def dur(text, what):
+    m = re.fullmatch(r"(\d+)([smh]?)", str(text).strip())
+    if not m:
+        die("bad %s duration '%s' (use e.g. 90s, 30m, 2h)" % (what, text))
+    return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
+
+
+def state_dir():
+    base = os.environ.get("KIT_STATE_DIR") or os.path.join(
+        os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "prosper-agentkit")
+    d = os.path.join(base, "stuckguard")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def cpu_secs(text):
+    days = 0
+    if "-" in text:
+        d, text = text.split("-", 1)
+        days = int(d)
+    secs = 0.0
+    for part in text.split(":"):
+        secs = secs * 60 + float(part)
+    return days * 86400 + secs
+
+
+def group(pgid):
+    """[(pid, cpu seconds, comm)] of the processes in process group pgid."""
+    out = subprocess.run(["/bin/ps", "-A", "-o", "pgid=,pid=,cputime=,comm="],
+                         capture_output=True, text=True).stdout
+    procs = []
+    for line in out.splitlines():
+        f = line.split(None, 3)
+        if len(f) < 4 or f[0] != str(pgid):
+            continue
+        try:
+            procs.append((int(f[1]), cpu_secs(f[2]), f[3]))
+        except ValueError:
+            continue
+    return procs
+
+
+def lstart(pid):
+    return subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+
+
+def watched(path):
+    """The folder whose writes count, or None when it is /, the home folder or above it: always written to."""
+    d = os.path.realpath(path)
+    home = os.path.realpath(os.environ.get("HOME") or os.path.expanduser("~"))
+    if d == "/" or home == d or home.startswith(d + "/"):
+        return None
+    return d
+
+
+def files_written(top, stamp, skip, limit):
+    """True when a regular file under top is newer than the stamp file, or when the scan takes over limit seconds."""
+    cmd = ["/usr/bin/find", top, "-maxdepth", str(DEPTH), "(", "-name", ".git", "-o", "-path", skip, ")", "-prune",
+           "-o", "-type", "f", "-newer", stamp, "-print", "-quit"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=limit)
+    except subprocess.TimeoutExpired:
+        return True
+    return bool(r.stdout.strip())
+
+
+def snapshot(pgid, path, command):
+    procs = group(pgid)
+    pids = [p[0] for p in procs]
+    with open(path, "w") as f:
+        f.write("stuckguard snapshot %s\ncommand: %s\npgid: %d\n\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), command, pgid))
+        if pids:
+            f.write(subprocess.run(["/bin/ps", "-o", "pid,ppid,pgid,stat,etime,cputime,command", "-p",
+                                    ",".join(map(str, pids))], capture_output=True, text=True).stdout)
+        jstack, sample = shutil.which("jstack"), shutil.which("sample")
+        jobs = []
+        for pid, _, comm in procs:
+            if os.path.basename(comm) == "java" and jstack:
+                cmd, out = [jstack, str(pid)], None
+            elif sample:
+                out = "%s.%d.sample" % (path, pid)
+                cmd = [sample, str(pid), "3", "-file", out]
+            else:
+                continue
+            jobs.append((pid, cmd, out, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                                         stdin=subprocess.DEVNULL, text=True)))
+        for pid, cmd, out, p in jobs:
+            try:
+                text = p.communicate(timeout=60)[0]
+            except subprocess.TimeoutExpired:
+                p.kill()
+                text = p.communicate()[0] + "\n(timed out)\n"
+            f.write("\n===== pid %d: %s\n%s" % (pid, " ".join(cmd), text))
+            if out and os.path.exists(out):
+                with open(out) as s:
+                    f.write(s.read())
+                os.unlink(out)
+    return pids
+
+
+def kill_group(pgid, grace, reap=None):
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    end = time.monotonic() + grace
+    while time.monotonic() < end:
+        if reap:
+            reap()
+        if not group(pgid):
+            return
+        time.sleep(0.2)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def alive_same(pgid, leader_start):
+    """The process group still exists and its leader, when alive, is the process started as pgid."""
+    if not group(pgid):
+        return False
+    now = lstart(pgid)
+    return not now or now == leader_start
+
+
+def enforce(argv):
+    """Detached: tee the pipe on to the log; at the deadline kill the group if it is still the same one."""
+    fd, pgid, leader_start, deadline, log, snap, grace, poll, command = argv
+    fd, pgid, deadline, grace, poll = int(fd), int(pgid), float(deadline), int(grace), int(poll)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    eof = False
+    next_check = 0.0
+    with open(log, "ab") as lf:
+        while True:
+            now = time.time()
+            if now >= deadline:
+                break
+            if now >= next_check:
+                if not alive_same(pgid, leader_start):
+                    return 0
+                next_check = now + poll
+            wait = max(0.0, min(next_check, deadline) - now)
+            if eof:
+                time.sleep(wait)
+                continue
+            r = select.select([fd], [], [], wait)[0]
+            if r:
+                data = os.read(fd, 65536)
+                if not data:
+                    eof = True
+                else:
+                    lf.write(data)
+                    lf.flush()
+        if not alive_same(pgid, leader_start):
+            return 0
+        snapshot(pgid, snap, command)
+        kill_group(pgid, grace)
+        lf.write(("\nstuckguard: DEADLINE: the enforcer killed process group %d; snapshot %s\n" % (pgid, snap)).encode())
+    return 0
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--_enforce":
+        sys.exit(enforce(sys.argv[2:]))
+    env = os.environ
+    deadline = dur(env.get("STUCKGUARD_DEADLINE", "30m"), "STUCKGUARD_DEADLINE")
+    quiet = dur(env.get("STUCKGUARD_QUIET", "15m"), "STUCKGUARD_QUIET")
+    poll = max(1, dur(env.get("STUCKGUARD_POLL", "5"), "STUCKGUARD_POLL"))
+    grace = dur(env.get("STUCKGUARD_GRACE", "10"), "STUCKGUARD_GRACE")
+    scan = dur(env.get("STUCKGUARD_SCAN", "60"), "STUCKGUARD_SCAN")
+    try:
+        scan_limit = float(env.get("STUCKGUARD_SCAN_TIMEOUT", "20"))
+    except ValueError:
+        die("bad STUCKGUARD_SCAN_TIMEOUT (seconds)")
+    wdir = "."
+    args = sys.argv[1:]
+    while args:
+        a = args[0]
+        if a == "--":
+            args = args[1:]
+            break
+        m = re.fullmatch(r"--(deadline|quiet|dir)(?:=(.*))?", a)
+        if m:
+            val = m.group(2)
+            if val is None:
+                if len(args) < 2:
+                    die("%s needs a value" % a)
+                val, args = args[1], args[1:]
+            if m.group(1) == "deadline":
+                deadline = dur(val, "--deadline")
+            elif m.group(1) == "dir":
+                if not os.path.isdir(val):
+                    die("--dir %s is not a folder" % val)
+                wdir = val
+            else:
+                quiet = dur(val, "--quiet")
+            args = args[1:]
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        elif a.startswith("-"):
+            die("unknown option %s" % a)
+        else:
+            break
+    if not args:
+        die("no command")
+    argv = ["/bin/bash", "-c", args[0]] if len(args) == 1 else args
+    command = " ".join(args)
+
+    sd = state_dir()
+    base = os.path.join(sd, "%s-%d" % (time.strftime("%Y%m%d-%H%M%S"), os.getpid()))
+    log, snap, stamp = base + ".log", base + ".snapshot.txt", base + ".stamp"
+    top = watched(wdir)
+    open(stamp, "w").close()
+
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    pgid = proc.pid
+    leader_start = lstart(pgid)
+
+    def on_signal(sig, _frame):
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        os._exit(128 + sig)
+
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, on_signal)
+
+    fd = proc.stdout.fileno()
+    lf = open(log, "ab")
+    out_ok = True
+
+    def emit(data):
+        nonlocal out_ok
+        lf.write(data)
+        lf.flush()
+        if out_ok:
+            try:
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+            except OSError:
+                out_ok = False
+
+    def say(text):
+        emit(text.encode())
+
+    def drain(limit):
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            if not select.select([fd], [], [], max(0.0, end - time.monotonic()))[0]:
+                return
+            data = os.read(fd, 65536)
+            if not data:
+                return
+            emit(data)
+
+    start = time.monotonic()
+    deadline_at, wall_deadline = start + deadline, time.time() + deadline
+    last_act = start
+    next_poll, next_scan = start + poll, start + scan
+    last_poll, last_cpu = start, sum(p[1] for p in group(pgid))
+    active = False  # output seen since the last poll
+    eof = False
+    while True:
+        if proc.poll() is not None:
+            if not eof:
+                drain(2.0)
+            break
+        now = time.monotonic()
+        wait = max(0.0, next_poll - now)
+        if eof:
+            time.sleep(min(wait, 0.2))
+        elif select.select([fd], [], [], min(wait, 0.5))[0]:
+            data = os.read(fd, 65536)
+            if not data:
+                eof = True
+            else:
+                emit(data)
+                last_act, active = time.monotonic(), True
+        now = time.monotonic()
+        if now < next_poll:
+            continue
+        next_poll = now + poll
+        if now >= deadline_at:
+            pids = snapshot(pgid, snap, command)
+            kill_group(pgid, grace, reap=proc.poll)
+            drain(1.0)
+            lf.flush()
+            with open(log, "rb") as f:
+                tail = f.read().splitlines()[-TAIL:]
+            say("\nstuckguard: DEADLINE: still running after %ds; killed process group %d (pids %s).\n"
+                "stuckguard: last %d lines of the log:\n" % (deadline, pgid, " ".join(map(str, pids)) or "-", TAIL))
+            say("".join(l.decode(errors="replace") + "\n" for l in tail))
+            say("stuckguard: snapshot %s\nstuckguard: log %s\n" % (snap, log))
+            os.unlink(stamp)
+            return 124
+        procs = group(pgid)
+        cpu = sum(p[1] for p in procs)
+        if cpu - last_cpu >= CPU_MIN * (now - last_poll):
+            active = True
+        last_cpu, last_poll = cpu, now
+        # Scan only when idle, at most every `scan` seconds, and once more before calling it quiet.
+        if not active and top and (now >= next_scan or now - last_act >= quiet):
+            t0 = time.time()
+            active = files_written(top, stamp, sd, scan_limit)
+            os.utime(stamp, (t0, t0))
+            next_scan = time.monotonic() + scan
+        if active:
+            last_act, active = now, False
+        elif now - last_act >= quiet:
+            pids = " ".join(str(p[0]) for p in procs) or "-"
+            when = time.strftime("%H:%M:%S", time.localtime(wall_deadline))
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            subprocess.Popen([sys.executable, "-I", "-B", os.path.abspath(__file__), "--_enforce", str(fd), str(pgid),
+                              leader_start, repr(wall_deadline), log, snap, str(grace), str(poll), command],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True, pass_fds=(fd,))
+            files = ("no file written under %s" % top if top else
+                     "file writes not watched (%s is /, the home folder or above it; pass --dir)" % os.path.realpath(wdir))
+            say("\nstuckguard: STUCK: no output, no CPU time and %s for %ds.\n"
+                "stuckguard: still running, not killed: pgid %d, pids %s; log %s\n"
+                "stuckguard: inspect it (jstack <pid>, sample <pid> 3, py-spy dump --pid <pid>) or stop it: "
+                "kill -TERM -- -%d\n"
+                "stuckguard: a detached enforcer kills the group at %s (the deadline) unless it ends first.\n"
+                % (files, quiet, pgid, pids, log, pgid, when))
+            os.unlink(stamp)
+            return 75
+    drain(0.0)
+    os.unlink(stamp)
+    rc = proc.returncode
+    return 128 - rc if rc < 0 else rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

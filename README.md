@@ -283,6 +283,7 @@ Everything reads only.
 | `compactguard-hook`, `-rules` | a `PreCompact` hook that caps the summary, and the matching rules |
 | `deny-system`, `deny-secrets`, `ask-destructive-gh`, `allow-readonly`, `allow-git`, `allow-build`, `allow-network` | permission rules in `~/.claude/settings.json`; rules you already have stay |
 | `guard-examples` | example config files for the guards and recommended settings |
+| `stuckguard-tools` | `stuckguard`, which runs a build or test command with a hard deadline and wakes its caller when the command goes quiet |
 | `slack-tools` | `slack-say.py` |
 | `prosper-rules` | how to use `ProsperApp ctl` |
 | `mcpbridge-tools` | `mcpbridge`, a stdio MCP server that keeps a remote MCP server's calls alive across network switches |

@@ -13,6 +13,11 @@
 # not a change: it stays quiet. --no-stamp: only the model's own plan stamps the heartbeat, so the status line still
 # goes red when the model has not run.
 #
+# With a valid DCH_SESSION, audit lines are filtered before the fingerprint by the PR's owning session (own_flags): its
+# own are kept, another live session's dropped, and an unowned one kept only by the first live heartbeat-watch.sh of
+# any session in pid-file name order, so every new flag wakes a session while any heartbeat is live. The arm baseline
+# is not filtered: a flag there at arm is no change, whoever holds it.
+#
 # It is also the session's notifier for its own detached PR watches (no `pr-watch.sh --follow` shell per PR): each
 # sweep reads the new lines of the pr-watch logs this session owns (<log>.owner names DCH_SESSION; a log with no owner
 # file, from before them, by its start line "starting by <DCH_SESSION>"), and exits 0 when one gets its end line (its
@@ -96,14 +101,24 @@ pidf="$state/$key.pid"
 exitf="$state/$session.exited"
 scanned=
 
+# hb_alive <pid file> <project> [repo owner]: prints the file's pid when it is alive and runs heartbeat-watch.sh
+# <project> (not a reused pid). An empty project: any project the file's name ends with (".<project>.pid"). Given a
+# repo owner, the watcher must also audit that owner's PRs: no owner argument, or that one (GitHub logins match in any
+# case).
+hb_alive() {
+  local pid
+  pid=$(cat "$1" 2>/dev/null) && [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  ps -p "$pid" -o args= 2>/dev/null | awk -v p="$2" -v o="${3:-}" -v f="${1##*/}" '{for (i = 1; i < NF; i++)
+    if ($i ~ /heartbeat-watch\.sh$/ && (p != "" ? $(i + 1) == p : substr(f, length(f) - length($(i + 1)) - 4) == "." $(i + 1) ".pid") &&
+      (o == "" || i + 2 > NF || tolower($(i + 2)) == tolower(o))) x = 1} END {exit !x}' || return 1
+  echo "$pid"
+}
+
 # The pid in the pid file when that process is alive and is a heartbeat-watch.sh of this project (not a reused pid).
 live_pid() {
   local pid
-  pid=$(cat "$pidf" 2>/dev/null) && [[ "$pid" =~ ^[0-9]+$ && "$pid" != "$$" ]] || return 1
-  kill -0 "$pid" 2>/dev/null || return 1
-  ps -p "$pid" -o args= 2>/dev/null | awk -v p="$project" '{for (i = 1; i < NF; i++)
-    if ($i ~ /heartbeat-watch\.sh$/ && $(i + 1) == p) f = 1} END {exit !f}' || return 1
-  echo "$pid"
+  pid=$(hb_alive "$pidf" "$project") && [[ "$pid" != "$$" ]] && echo "$pid"
 }
 
 # first_watcher: this watcher is the session's oldest live heartbeat-watch.sh by pid-file age, the one that follows the
@@ -117,11 +132,7 @@ first_watcher() {
     [[ -f "$f" ]] || continue
     if [[ "$f" != "$pidf" ]]; then
       prj=${f##*/} prj=${prj#"$session".} prj=${prj%.pid}
-      pid=$(cat "$f" 2>/dev/null) || continue
-      [[ "$pid" =~ ^[0-9]+$ ]] || continue
-      kill -0 "$pid" 2>/dev/null || continue
-      ps -p "$pid" -o args= 2>/dev/null | awk -v p="$prj" '{for (i = 1; i < NF; i++)
-        if ($i ~ /heartbeat-watch\.sh$/ && $(i + 1) == p) f = 1} END {exit !f}' || continue
+      pid=$(hb_alive "$f" "$prj") || continue
     else
       pid=$$
     fi
@@ -258,7 +269,82 @@ sweep_audit() {
     audit_fails=$((audit_fails + 1))
     return 1
   fi
-  audit=$(audit_keys <<<"$out")
+  audit_all=$(audit_keys <<<"$out")
+  audit=$(own_flags <<<"$audit_all")
+}
+
+# Every session pushes as the same GitHub user, so every session's audit lists every session's PRs. own_flags keeps the
+# audit keys this watcher wakes on, before they are fingerprinted. A PR's owner is the session of its live
+# `pr-watch.sh --external` registration, else the owner of its pr-watch log (<log>.owner or the start line, even when
+# that watch has ended); an owner with no live heartbeat-watch.sh that audits the PR's repo owner counts as none.
+# Owned by this session: kept; by another: dropped (its own heartbeat wakes on it); by none: kept only by the holder,
+# the first live heartbeat-watch.sh of any session that audits that repo owner in pid-file name order (C locale, so
+# every watcher picks the same one; none found keeps it), so an unowned flag wakes one session while any heartbeat is
+# live. The filter picks only which keys absent at arm wake this watcher: the arm baseline holds every key unfiltered
+# (all of them were seen by the sweep before the arm), so a re-arm never turns a flag that was there into news. Decided
+# afresh each audit sweep, so a new flag whose owner or holder goes away mid-run wakes the next holder. Without a valid
+# DCH_SESSION nothing is dropped.
+own_flags() {
+  local k u last='' keep='' ro rn o h holder_memo=''
+  [[ -n "$owned_by" ]] || { cat; return; }
+  while IFS= read -r k; do
+    u=${k#pr } u=${u%% *}
+    if [[ "$u" != "$last" ]]; then
+      last=$u keep=1
+      if [[ "$u" =~ /([^/]+)/([^/]+)/pull/([0-9]+)$ ]]; then
+        ro=${BASH_REMATCH[1]} rn=${BASH_REMATCH[2]}
+        o=$(ext_owner "$prdir/$ro/$rn/${BASH_REMATCH[3]}.external")
+        if [[ -z "$o" ]]; then
+          h=
+          { read -r h <"$prdir/$ro/$rn/${BASH_REMATCH[3]}.log"; } 2>/dev/null
+          owner_of "$prdir/$ro/$rn/${BASH_REMATCH[3]}.log" "$h"
+          o=$w
+        fi
+        if [[ "$o" != "$owned_by" ]]; then
+          if [[ -n "$o" ]] && heard "$o" "$ro"; then keep=; else holder_for "$ro" || keep=; fi
+        fi
+      fi
+    fi
+    [[ -n "$keep" ]] && printf '%s\n' "$k"
+  done
+  return 0
+}
+
+# ext_owner <file>: the session of a live --external registration (session, pid, `ps -o lstart=` of the pid, one per
+# line; live while the pid is alive with that start time, as pr-watch.sh's ext_session reads it), or nothing.
+ext_owner() {
+  local s p st now=
+  { { read -r s && read -r p && read -r st; } <"$1"; } 2>/dev/null || return 0
+  [[ "$p" =~ ^[0-9]+$ && -n "$st" ]] && kill -0 "$p" 2>/dev/null || return 0
+  read -r now < <(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$p" 2>/dev/null) # trimmed, C locale, UTC: as ps_start
+  [[ "$now" == "$st" ]] && echo "$s"
+  return 0
+}
+
+# heard <session> <repo owner>: the session has a live heartbeat-watch.sh whose audit lists that owner's PRs.
+heard() {
+  local f p
+  for f in "$state/$1".*.pid; do
+    p=${f##*/} p=${p#"$1".} p=${p%.pid}
+    hb_alive "$f" "$p" "$2" >/dev/null && return 0
+  done
+  return 1
+}
+
+# holder_for <repo owner>: this watcher is the first live heartbeat-watch.sh, across sessions, whose audit lists that
+# owner's PRs, in pid-file name order, or there is none (its own pid file gone). Name order, not age: a re-arm writes
+# its pid file under the same name, so the holder stays put while watchers re-arm. Sorted in the C locale, so watchers
+# run under different locales agree. Once per owner per audit sweep (holder_memo).
+holder_for() {
+  local f r=0
+  case "$holder_memo" in *" $1=1 "*) return 0 ;; *" $1=0 "*) return 1 ;; esac
+  while IFS= read -r f; do
+    [[ -f "$f" ]] || continue
+    [[ "$f" == "$pidf" ]] && break # its own audit listed the PR, so it audits that owner
+    hb_alive "$f" "" "$1" >/dev/null && { r=1; break; }
+  done < <(printf '%s\n' "$state"/*.pid | LC_ALL=C sort)
+  holder_memo="$holder_memo $1=$((1 - r)) "
+  return $r
 }
 
 # The session's own detached pr-watch logs: pr-watch.sh --detach writes the owner (DCH_SESSION) to <log>.owner and ends
@@ -379,7 +465,7 @@ fi
 base_plan=$plan
 # gh unreachable at arm time: the first audit that works becomes the baseline.
 base_audit= have_audit=
-sweep_audit && { base_audit=$audit; have_audit=1; }
+sweep_audit && { base_audit=$audit_all; have_audit=1; }
 last_audit=$SECONDS
 # Only the session's first watcher follows its logs (scanned set); another one takes them over, as at arm, on the first
 # sweep after the first is gone.
@@ -436,7 +522,7 @@ while :; do
         a=$(new_lines "$base_audit" "$audit")
         [[ -n "$a" ]] && found="${found:+$found$'\n'}$a"
       else
-        base_audit=$audit have_audit=1
+        base_audit=$audit_all have_audit=1
       fi
     fi
   fi

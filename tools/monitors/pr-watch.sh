@@ -7,6 +7,7 @@
 #        pr-watch.sh --follow <log | pr-number|url [owner/repo]>
 #        pr-watch.sh --threads <pr-number|url> [owner/repo]
 #        pr-watch.sh --audit [owner]
+#        pr-watch.sh --external <pr-number|url> [owner/repo] --pid <pid>
 #
 # Exits 0 once merged or closed, 3 when the author owes the next action (named on the last line): new review comments,
 # unresolved threads at the start, a draft, a merge conflict, CI red with a failed step or after the reruns are spent,
@@ -35,9 +36,15 @@
 # PR's log. --threads prints every unresolved review thread of a PR once: id, path:line, opener, first line.
 #
 # --audit lists your open PRs (under owner, or everywhere) that are draft, CHANGES_REQUESTED, hold unresolved threads,
-# are DIRTY or red, or have no live watcher (a running `pr-watch.sh <n> <owner/repo>` or `pr-watch.sh <url>`; a green
-# one with nothing else owed reads "green, unmerged, no live watcher": it would stall), one line each with every reason. Exits 0
+# are DIRTY or red, or have no live watcher (a running `pr-watch.sh <n> <owner/repo>` or `pr-watch.sh <url>`, or a live
+# --external registration; a green one with nothing else owed reads "green, unmerged, no live watcher": it would stall), one line each with every reason. Exits 0
 # when nothing is owed, 3 otherwise, 1 when the query failed. Kills nothing.
+#
+# --external registers a watch-only watcher for a PR the session (DCH_SESSION) watches by other means (its own script):
+# <log dir>/<n>.external, next to the PR's --detach log, holds the session, the pid and that pid's start time
+# (`ps -o lstart=`), written whole then moved. It counts while that pid is alive with the same start time, so a dead or
+# reused pid is ignored and needs no cleanup. It merges nothing. Refuses (64) without a valid DCH_SESSION or a live pid.
+# heartbeat-watch.sh reads it to tell which session an --audit line belongs to.
 #
 # Passing a local repo dir enables the last-resort retrigger: an empty commit pushed with plumbing,
 # which is the only retrigger that works when a provider outage killed the runs the merge gate
@@ -73,8 +80,9 @@ audit() {
   while IFS=$'\t' read -r url repo num green reasons; do
     [[ -n "$url" ]] || continue
     total=$((total + 1))
-    # A green PR with no watcher is the one nobody merges: it sits OPEN CLEAN until someone looks.
-    if ! grep -qxF "$repo#$num" <<<"$live"; then
+    # A green PR with no watcher is the one nobody merges: it sits OPEN CLEAN until someone looks. A live --external
+    # registration is a watcher too.
+    if ! grep -qxF "$repo#$num" <<<"$live" && [[ -z "$(ext_session "$(watch_log "$repo" "$num")")" ]]; then
       [[ -z "$reasons" && "$green" == true ]] && reasons="green, unmerged, no live watcher" ||
         reasons="${reasons:+$reasons, }no live watcher"
     fi
@@ -117,6 +125,49 @@ log_owner() {
     [[ "$o" == *" starting by "* ]] && o=${o##* starting by } || o=
   fi
   echo "$o"
+}
+
+# ext_session <log>: the session of the PR's live --external registration (<log dir>/<n>.external: session, pid and
+# that pid's start time, one per line), or nothing. Live: the pid is alive and `ps -o lstart=` still gives the
+# recorded start, so a reused pid does not count. heartbeat-watch.sh reads the file the same way.
+ext_session() {
+  local s p st now
+  { { read -r s && read -r p && read -r st; } <"${1%.log}.external"; } 2>/dev/null || return 0
+  [[ "$p" =~ ^[0-9]+$ && -n "$st" ]] && kill -0 "$p" 2>/dev/null || return 0
+  now=$(ps_start "$p")
+  [[ "$now" == "$st" ]] && echo "$s"
+  return 0
+}
+
+# ps_start <pid>: the pid's start time, `ps -o lstart=` with the padding trimmed (ps pads it with trailing spaces),
+# in the C locale and UTC: ps formats it in the caller's LC_TIME and TZ, and every session must read it the same way.
+ps_start() { local s=; read -r s < <(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null); echo "$s"; }
+
+# --external <pr|url> [owner/repo] --pid <pid>: a watch-only watcher held by DCH_SESSION, for a PR the session watches
+# by other means. The file is written whole, then moved.
+external() {
+  local a pr='' r='' pid='' num repo f st
+  while (($#)); do
+    a=$1; shift
+    if [[ "$a" == --pid ]]; then pid=${1:-}; shift; elif [[ -z "$pr" ]]; then pr=$a; else r=$a; fi
+  done
+  if [[ ! "${DCH_SESSION:-}" =~ ^[0-9A-Za-z._-]{1,64}$ ]]; then
+    echo "pr-watch: --external needs a valid DCH_SESSION (the session that holds the watch)" >&2
+    return 64
+  fi
+  st=
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && st=$(ps_start "$pid")
+  if [[ -z "$st" ]]; then
+    echo "usage: ${0##*/} --external <pr-number|url> [owner/repo] --pid <pid> (the pid of a live process)" >&2
+    return 64
+  fi
+  target "--external <pr-number|url> [owner/repo] --pid <pid>" "$pr" "$r" || return
+  f=$(watch_log "$repo" "$num")
+  f="${f%.log}.external"
+  (umask 077 && mkdir -p "${f%/*}") || return 1
+  printf '%s\n' "$DCH_SESSION" "$pid" "$st" >"$f.$$" && mv -f "$f.$$" "$f" || return 1
+  echo "pr-watch: $repo#$num watched externally by $DCH_SESSION (pid $pid)"
+  echo "registration: $f"
 }
 
 # owner_heard <session>: the session has a live heartbeat-watch.sh, so it is woken when its watches end. Its pid files
@@ -297,9 +348,14 @@ if [[ "${1:-}" == --detach ]]; then
   detach "$@"
   exit
 fi
+if [[ "${1:-}" == --external ]]; then
+  shift
+  external "$@"
+  exit
+fi
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: ${0##*/} <pr-number|url> [owner/repo] [local-repo-dir] | --detach <pr> [owner/repo] [dir] | --follow <log|pr> | --threads <pr> | --audit [owner]" >&2
+  echo "usage: ${0##*/} <pr-number|url> [owner/repo] [local-repo-dir] | --detach <pr> [owner/repo] [dir] | --follow <log|pr> | --threads <pr> | --audit [owner] | --external <pr> [owner/repo] --pid <pid>" >&2
   exit 64
 fi
 PR="$1"
