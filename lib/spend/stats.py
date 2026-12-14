@@ -31,7 +31,10 @@ session repeats in two transcripts count in each. `ungrouped_totals` is the tota
 `unattributed.waste` covers the workers whose main transcript is gone (so in no session): their past-200k count and
 dollars, the main-transcript fields 0.
 
-`capacity.projection` per account with a reading: {label, projected_points_at_reset, exhausts_at}. Linear: the points
+`capacity` counts only the known (labelled) accounts: an unlabeled-N one is out of account_weeks, capacity_points,
+week_points_used, resets and projection (an empty known set, state.json missing or unreadable, means no filter: every
+account counts). `capacity.projection` per known account with a reading: {label, projected_points_at_reset,
+exhausts_at}. Linear: the points
 of the last reading before the window's end over the time since the current reset week began (the reset minus 7
 days), carried on to the reset; exhausts_at is the time that line crosses 100 (null when it does not before the
 reset). Both null when no reset ahead is known. The schema stays 1: keys are only ever added.
@@ -238,15 +241,18 @@ def waste_total(ws):
             **{k: sum((w[k] for w in ws), 0.0) for k in ("workers_over_200k_usd", "ack_messages_usd")}}
 
 
-def capacity(obs, end, lab, seat):
-    """Accounts with a reading, their resets and the linear projection of each one's current-week points to its reset
+def capacity(obs, end, lab, seat, known):
+    """Known accounts with a reading (one outside `known`, shown as unlabeled-N, weighs 0: the pool no longer has it;
+    an empty `known`, state.json missing or unreadable, means no filter: every account counts), their resets and the
+    linear projection of each one's current-week points to its reset
     (see the module docstring). account_weeks and week_points_used are in full-size account-weeks: each account counts
     its seat weight (ccdata.seat_weights, default 1; 0 leaves it out), account_weeks rounded to an int (Prosper reads an
-    Int); capacity_points is the exact sum of the weights x 100 (additive key, schema 1). The projection stays in the account's own points."""
+    Int); capacity_points is the exact sum of the weights x 100 (additive key, schema 1).
+    The projection stays in the account's own points."""
     weeks, used, resets, proj = 0, 0.0, [], []
     for a, rs in sorted(obs.items(), key=lambda x: lab(x[0])):
         last = next((x for x in reversed(rs) if x[1] is not None and x[0] < end), None)
-        if not last:
+        if not last or (known and a not in known):
             continue
         r = last[2] if isinstance(last[2], (int, float)) else None
         k = seat.get(lab(a), 1)
@@ -325,7 +331,7 @@ def stats(groups, start, end, mains, workers, rows, led, known, seat, defects=()
                     "sessions": {x: {**{k: r[x][k] for k in ("name", "found", "ledger_project")}, **total([r[x]])} for x in r},
                     "ungrouped": sorted(active - grouped), "ungrouped_totals": total([r[x] for x in sorted(active - grouped)]),
                     "unattributed": {"points": un, "waste": waste_total([lost])},
-                    "capacity": capacity(obs, end, lab, seat)})
+                    "capacity": capacity(obs, end, lab, seat, known)})
 
 
 def rounded(x):
@@ -413,8 +419,14 @@ def selftest():
     # projection: 2 days into the week at 40 points -> 140 at the reset, 100 reached 5 days in; 1 day in at 10 -> 70, never
     R, D = T + 5 * 86400, 86400
     lim = lambda acct, t, u, reset: {"t": t, "acct": acct, "conv": "s/", "usage": {}, "limits": {"seven_day": {"utilization": u, "reset": reset}}}
-    c = capacity(readings([lim("acct-a", R - 5 * D, .4, R), lim("acct-b", R - 5 * D, .1, R + D), lim("acct-c", T - D, .3, T - 1)]),
-                 R - 4 * D, lambda a: a, {})
+    # old-x and old-y are outside the known pool (one read this week, one past its reset): both
+    # weigh 0; acct-c, labelled and past its reset with no reading since, keeps its weight with 0 used
+    rd = readings([lim("acct-a", R - 5 * D, .4, R), lim("acct-b", R - 5 * D, .1, R + D),
+                   lim("acct-c", T - D, .3, T - 1), lim("old-x", R - 5 * D, .6, R), lim("old-y", T - D, .5, T - 1)])
+    c = capacity(rd, R - 4 * D, lambda a: a, {}, {"acct-a", "acct-b", "acct-c"})
+    # empty known (state.json missing or unreadable) is no filter: all five accounts count
+    assert capacity(rd, R - 4 * D, lambda a: a, {}, set())["capacity_points"] == 500, "empty known must not filter"
+    assert [x["label"] for x in c["resets"]] == ["acct-a", "acct-b", "acct-c"] and c["capacity_points"] == 300, c
     pr = {p["label"]: p for p in c["projection"]}
     assert abs(pr["acct-a"]["projected_points_at_reset"] - 140) < 1e-6 and pr["acct-a"]["exhausts_at"] == iso(R - 2 * D), pr
     assert abs(pr["acct-b"]["projected_points_at_reset"] - 70) < 1e-6 and pr["acct-b"]["exhausts_at"] is None, pr
@@ -422,8 +434,10 @@ def selftest():
     assert (c["account_weeks"], c["week_points_used"]) == (3, 50), c
     # seat weights: b at 0.154 counts 0.154 of a week and 0.154 x its 10 points; c left out (0); projections stay raw
     c = capacity(readings([lim("acct-a", R - 5 * D, .4, R), lim("acct-b", R - 5 * D, .1, R + D), lim("acct-c", T - D, .3, T - 1),
-                           lim("acct-d", R - 5 * D, .2, R)]), R - 4 * D, lambda a: a, {"acct-b": 0.154, "acct-c": 0, "acct-d": 0.5})
-    assert c["account_weeks"] == 2 and type(c["account_weeks"]) is int and abs(c["capacity_points"] - 165.4) < 1e-6 and abs(c["week_points_used"] - 51.54) < 1e-6, c
+                           lim("acct-d", R - 5 * D, .2, R)]), R - 4 * D, lambda a: a,
+                 {"acct-b": 0.154, "acct-c": 0, "acct-d": 0.5}, {"acct-a", "acct-b", "acct-c", "acct-d"})
+    assert c["account_weeks"] == 2 and type(c["account_weeks"]) is int, c
+    assert abs(c["capacity_points"] - 165.4) < 1e-6 and abs(c["week_points_used"] - 51.54) < 1e-6, c
     assert abs({p["label"]: p for p in c["projection"]}["acct-b"]["projected_points_at_reset"] - 70) < 1e-6, c
     print("stats: checks passed")
 
