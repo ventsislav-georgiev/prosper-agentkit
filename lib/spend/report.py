@@ -143,31 +143,52 @@ def main():
     try:
         import sqlite3
         iso = datetime.fromtimestamp(start, __import__("datetime").timezone.utc).strftime("%Y-%m-%dT%H:%M")
-        rows = sqlite3.connect(ledger_uri(), uri=True).execute(
-            "select project, entry_id, payload from events where action='append:dispatch' and occurred_at>=? order by id",
-            (iso,)).fetchall()
-        seq = defaultdict(list)
-        for proj, eid, payload in rows:
+        iso_end = datetime.fromtimestamp(end, __import__("datetime").timezone.utc).strftime("%Y-%m-%dT%H:%M")
+        db = sqlite3.connect(ledger_uri(), uri=True)
+        # No start bound: an entry counts only when its FIRST-EVER dispatch is in the window, and its first tier is that one.
+        rows = db.execute(
+            "select id, project, entry_id, payload, occurred_at from events where action='append:dispatch' and occurred_at<? order by id",
+            (iso_end,)).fetchall()
+        seq = defaultdict(list)   # (project, entry) -> [(event id, tier)]
+        first_at = {}
+        for eid_, proj, eid, payload, at in rows:
             m = re.search(r"worker-(opus|sonnet|haiku|fable)(?:-(\w+))?", payload)
             if m:
-                seq[(proj, eid)].append(m[1] + ("-" + m[2] if m[2] else ""))
+                key = (proj, eid)
+                first_at.setdefault(key, at)
+                seq[key].append((eid_, m[1] + ("-" + m[2] if m[2] else "")))
+        seq = {k: v for k, v in seq.items() if first_at[k] >= iso}
         tiers = defaultdict(lambda: [0, 0, 0])   # dispatches, entries, entries later redone on another model
         for tl in seq.values():
-            for t in tl:
+            for _, t in tl:
                 tiers[t][0] += 1
-            tiers[tl[0]][1] += 1
-            tiers[tl[0]][2] += any(t != tl[0] for t in tl[1:])
-        print("ledger dispatches in window (first tier of an entry: dispatches, entries, entries later sent to another tier):")
+            tiers[tl[0][1]][1] += 1
+            tiers[tl[0][1]][2] += any(t != tl[0][1] for _, t in tl[1:])
+        print("ledger dispatches in window (first tier of an entry first dispatched in the window: dispatches up to the window end, "
+              "entries, entries later sent to another tier):")
         for t, v in sorted(tiers.items()):
             print(f"  {t:14s} {v[0]:4d} dispatches  {v[1]:4d} entries  {v[2]:3d} later on another tier")
         rank = {"haiku": 0, "sonnet-low": 1, "sonnet-medium": 2, "opus-low": 3, "opus-medium": 4, "opus-high": 5,
                 "opus-xhigh": 6, "opus-max": 7}
-        up = defaultdict(lambda: [0, 0])   # first tier -> entries, entries escalated to a higher tier (a failed review)
-        for tl in seq.values():
-            up[tl[0]][0] += 1
-            up[tl[0]][1] += any(rank.get(t, -1) > rank.get(tl[0], 99) for t in tl[1:])
-        iso_end = datetime.fromtimestamp(end, __import__("datetime").timezone.utc).strftime("%Y-%m-%dT%H:%M")
-        closed = sqlite3.connect(ledger_uri(), uri=True).execute(
+        fails = defaultdict(list)   # (project, entry) -> ids of review events that failed a worker (tier set and not main, or missing)
+        for rid, proj, eid, payload in db.execute(
+                "select id, project, entry_id, payload from events where action='append:review' and occurred_at<? order by id", (iso_end,)):
+            try:
+                p = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(p, dict) and p.get("verdict") == "fail" and p.get("tier") != "main":
+                fails[(proj, eid)].append(rid)
+
+        def escalated(key, tl):
+            first = tl[0]
+            return any(rank.get(t, -1) > rank.get(first[1], 99) and any(first[0] < r < i for r in fails.get(key, []))
+                       for i, t in tl[1:])
+        up = defaultdict(lambda: [0, 0])   # first tier -> entries, entries escalated to a higher tier after a worker's failed review
+        for key, tl in seq.items():
+            up[tl[0][1]][0] += 1
+            up[tl[0][1]][1] += escalated(key, tl)
+        closed = db.execute(
             "select count(distinct project||'/'||entry_id) from events where action='status' and payload like '%DONE%' "
             "and occurred_at>=? and occurred_at<?", (iso, iso_end)).fetchone()[0]
         print(f"ledger entries closed in window: {closed}  (${T / closed:.2f} per closed entry)" if closed else "no entries closed")

@@ -249,7 +249,9 @@ Everything reads only.
 - **Breakdown:**
   - main sessions against workers; cache reads, writes and output;
   - full cache rewrites by cause (expiry, account rotation, compaction, other);
-  - workers by model and by tier; ledger dispatches per tier, with the entries later sent to a higher tier;
+  - workers by model and by tier; ledger dispatches per tier (only entries whose first-ever dispatch is in the window; later dispatches
+    count up to the window end), with the entries later sent to another tier, and those escalated to a higher tier (a later dispatch of
+    a higher rank after a failed review of a worker, that is a `fail` review whose tier is not `main`);
   - the cost per closed ledger entry.
 - **Prosper's pool files:** usage rows, events and `state.json` under
   `~/Library/Application Support/Prosper/agentpool` (`ccpool` before Prosper's rename), for bench and rotation events, refused startup quota checks,
