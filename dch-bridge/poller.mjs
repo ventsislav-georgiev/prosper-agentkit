@@ -6,12 +6,16 @@
 //   poller refreshes its mtime every few seconds. A lock whose pid is gone or whose mtime is over LOCK_STALE_MS old is
 //   taken over. Every tick the poller re-reads the lock and exits once it no longer names it, so two that raced a
 //   takeover shrink back to one.
-// - Watch set: the live sessions from one long-lived `dch --ls-json --follow` child (dch README: the full array once,
-//   then again on one line on every change). A row's `claude_session_id` is the sid of prs-<sid>.json, `name` its
-//   DCH_SESSION; a row with no claude_session_id (no single Claude there) is skipped. Only those sids are read: a
-//   prs file of an ended session, or of the sid a live session had before /clear, is never polled. The poller acts
-//   only when that sid set changes (rows change on every activity tick), and a change wakes it for a pass at once.
-//   No dch on PATH: an empty set, so it idles and exits.
+// - Watch set: the live sessions from a one-shot `dch --ls-json` (one array line, then dch exits; no long-lived child,
+//   Prosper keeps its own follow). It is read before a pass when SET_REFRESH_MS has passed or a trigger stamp is newer
+//   than the last read, and, while the poller sleeps, at most once per SET_REFRESH_MS; a read that finds a different
+//   sid set runs a pass at once. A read that outlives LS_TIMEOUT_MS is killed (child.kill, never by a bare pid).
+//   A row's `claude_session_id` is the sid of prs-<sid>.json, `name` its DCH_SESSION; a row with no claude_session_id
+//   (no single Claude there) is skipped. Only those sids are read: a prs file of an ended session, or of the sid a
+//   live session had before /clear, is never polled. The poller acts only when that sid set changes (rows change on
+//   every activity tick). Once dch has answered, a read that times out or fails keeps the previous set. No dch on
+//   PATH, or one whose first read fails or times out: nothing is live, so it exits at once, leaving its lock
+//   COOLDOWN_MS.
 // - One pass: every live session's open PRs, deduped by URL, read in one batched GraphQL call per host (prs.mjs
 //   fetchStatuses, CHUNK PRs per call), then written back to each session's own prs-<sid>.json and pushed to that
 //   session's dch meta (lib/meta.mjs), so a PR two sessions track is fetched once and lands in both.
@@ -21,7 +25,7 @@
 //
 // Seam for event triggers (a hook that sees a push, a /notifications check): call requestPass() (exported here and
 // from lib/trigger.mjs), which stamps <kit state>/hud/prs-poller.trigger. A sleeping poller checks that stamp every
-// TICK_MS and runs its next pass at once when it is newer than the last pass's start; the stamp also counts as a
+// TICK_MS and runs its next pass at once (after a fresh read of the live set) when it is newer than the last pass's start; the stamp also counts as a
 // recent event, so the interval stays fast for RECENT_MS. Pair it with ensurePoller() when the caller may run with no
 // poller up. A rate-limit backoff is never cut short by a trigger. The callers (step 3): prs.mjs add; the PostToolUse
 // Bash hook (hooks/prs-add.py) on a `git push` or `gh pr create|merge|ready` in any session, which stamps the file
@@ -29,10 +33,9 @@
 // - Change check (step 5): while it sleeps, the poller asks GET /notifications with If-None-Match/If-Modified-Since
 //   (lib/notify.mjs) at most once per X-Poll-Interval; a 304 is free, and news about a tracked PR runs a pass at once.
 //   A token without the scope, or a failing gh, turns the check off until the poller exits.
-// - Signals: SIGTERM, SIGINT and SIGHUP stop the dch watch child and release the lock before exiting.
+// - Signals: SIGTERM, SIGINT and SIGHUP kill an in-flight dch read and release the lock before exiting.
 import { spawn } from 'node:child_process';
 import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, utimesSync, writeSync } from 'node:fs';
-import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { pushMeta } from './lib/meta.mjs';
 import { checkNotify, initialNotify } from './lib/notify.mjs';
@@ -51,6 +54,8 @@ export const IDLE_EXIT_MS = 10 * 60_000;
 export const LOCK_STALE_MS = 60_000;
 export const TICK_MS = 1_000;
 export const COOLDOWN_MS = 30_000; // a poller that found no dch leaves its lock this long, so renders do not respawn it each time
+export const SET_REFRESH_MS = 30_000; // the live-set read (`dch --ls-json`) runs at most this often while sleeping
+export const LS_TIMEOUT_MS = 10_000;  // a dch that has not answered by then is killed, and the previous set stays
 const PASS_BUDGET_MS = 40_000; // gh calls of one pass; well inside LOCK_STALE_MS, since they block the lock's refresh
 
 const SID = /^[0-9A-Za-z-]{1,64}$/;
@@ -87,33 +92,32 @@ export function liveFromLine(line) {
 }
 const sameLive = (a, b) => a.size === b.size && [...a].every(([k, v]) => b.get(k) === v);
 
-// Follows `dch --ls-json --follow`; calls onChange(map) on the first array and whenever the sid -> name map changes.
-// A child that exits is restarted after RESTART_MS; one that cannot start (no dch) is not, and the set stays empty.
-const RESTART_MS = 10_000;
-export function watchLive(onChange, { cmd = 'dch', args = ['--ls-json', '--follow'], onDead = () => {} } = {}) {
-  let child = null, cur = null, stopped = false, timer = null;
-  const start = () => {
-    if (stopped) return;
-    let missing = false;
-    try {
-      child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'ignore'] });
-    } catch { return; }
-    child.on('error', (e) => { missing = e?.code === 'ENOENT'; });
-    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (line) => {
-      const m = liveFromLine(line);
-      if (!m || (cur && sameLive(cur, m))) return;
-      cur = m;
-      onChange(new Map(m));
+// One `dch --ls-json` read: spawns it, takes the one array line it prints, and lets it exit. Resolves (never rejects)
+//   { status: 'ok', live: Map }  an array came back;
+//   { status: 'down' }           no dch, a non-zero exit, or output that is no array: no answer, the caller keeps its previous set;
+//   { status: 'timeout' }        no answer after timeoutMs: killed (child.kill), the caller keeps its previous set.
+// `track(child|null)` lets the caller kill an in-flight child on a signal.
+export function readLive({ cmd = 'dch', args = ['--ls-json'], timeoutMs = LS_TIMEOUT_MS, track = () => {} } = {}) {
+  return new Promise((resolve) => {
+    let child, out = '', done = false, timer = null;
+    const finish = (r) => { if (done) return; done = true; clearTimeout(timer); track(null); resolve(r); };
+    try { child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'ignore'] }); } catch { finish({ status: 'down' }); return; }
+    track(child);
+    child.on('error', () => finish({ status: 'down' }));
+    child.stdout.on('data', (d) => { out += d; });
+    child.on('close', (code) => {
+      const line = out.split('\n').map((l) => l.trim()).filter(Boolean).pop();
+      const live = code === 0 && line ? liveFromLine(line) : null;
+      finish(live ? { status: 'ok', live } : { status: 'down' });
     });
-    child.on('close', () => {
-      child = null;
-      // never answered (no dch, or one without --ls-json --follow): nothing can ever be live, so no restart
-      if (cur === null || missing) { if (!stopped) onDead(); return; }
-      if (!stopped) { timer = setTimeout(start, RESTART_MS); timer.unref?.(); }
-    });
-  };
-  start();
-  return { stop() { stopped = true; clearTimeout(timer); try { child?.kill(); } catch { /* gone */ } } };
+    timer = setTimeout(() => {
+      // child.kill, never process.kill(pid): 'close' waits for stdio, so the child may be reaped already (a grandchild
+      // holding its stdout) and its pid reused; child.kill is a no-op once node has seen the exit
+      try { child?.kill('SIGKILL'); } catch { /* gone */ }
+      finish({ status: 'timeout' });
+    }, timeoutMs);
+    timer.unref?.();
+  });
 }
 
 /* ---------- lock ---------- */
@@ -192,31 +196,44 @@ export function pass(live, { deadline = Date.now() + PASS_BUDGET_MS, push = push
 /* ---------- the process ---------- */
 const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
-// The running poller's cleanup (stop the dch watch child, release the lock) for the signal handlers at the end: a
-// poller killed by SIGTERM, SIGINT or SIGHUP never reaches run()'s finally and would orphan its `dch --ls-json --follow`.
+// The running poller's cleanup (kill an in-flight dch read, release the lock) for the signal handlers at the end: a
+// poller killed by SIGTERM, SIGINT or SIGHUP never reaches run()'s finally and would leave its lock behind.
 let cleanup = null;
 export function stopNow() { const c = cleanup; cleanup = null; c?.(); }
 
-// Options are for the tests: a stub watch, shorter idle and tick, and the between-pass change check (`notify(st, urls)`
-// -> { st, pass }, lib/notify.mjs checkNotify; null: no check).
-export async function run({ watch = watchLive, idleExitMs = IDLE_EXIT_MS, tickMs = TICK_MS, firstWaitMs = 5_000,
-  notify = checkNotify } = {}) {
+// Options are for the tests: `read` (the live-set read, default readLive on dchCmd with lsTimeoutMs), `setRefreshMs`,
+// shorter idle and tick, and the between-pass change check (`notify(st, urls)` -> { st, pass }, lib/notify.mjs
+// checkNotify; null: no check).
+export async function run({ read = null, dchCmd = 'dch', lsTimeoutMs = LS_TIMEOUT_MS, setRefreshMs = SET_REFRESH_MS,
+  idleExitMs = IDLE_EXIT_MS, tickMs = TICK_MS, notify = checkNotify } = {}) {
   if (!acquire()) return;
-  let live = new Map(), known = false, wake = false;
-  let dead = false, cooldown = false;
+  let live = new Map(), answered = false, dead = false, cooldown = false, lastRead = 0, inflight = null;
+  const doRead = read ?? (() => readLive({ cmd: dchCmd, timeoutMs: lsTimeoutMs, track: (c) => { inflight = c; } }));
   let nst = notify ? initialNotify() : { on: false };
-  const w = watch((m) => { live = m; known = true; wake = true; }, { onDead: () => { dead = true; known = true; } });
-  cleanup = () => { w.stop(); if (!cooldown) release(); };
+  cleanup = () => { try { inflight?.kill('SIGKILL'); } catch { /* gone */ } if (!cooldown) release(); };
+  // One read of the live set. Returns true when the sid -> name map changed. A timeout or a failed read keeps the
+  // previous set; either one before dch has ever answered is dead (the cooldown exit).
+  const refresh = async () => {
+    lastRead = Date.now();
+    const r = await doRead();
+    if (r.status !== 'ok') { if (!answered) dead = true; return false; }
+    answered = true;
+    const changed = !sameLive(live, r.live);
+    live = r.live;
+    return changed;
+  };
+  // due: the window is over, or a trigger stamp is newer than the last read
+  const due = () => Date.now() - lastRead >= setRefreshMs || lastRequest() > lastRead;
   try {
-    for (const end = Date.now() + firstWaitMs; !known && Date.now() < end;) await sleep(Math.min(100, tickMs)); // the first array
+    await refresh();
     let idleSince = null, streak = 0;
     for (;;) {
       if (!owns()) return;
       // no dch: nothing is live and nothing will be; the lock stays COOLDOWN_MS so renders do not respawn it each time
       if (dead) { touchLock(); cooldown = true; return; }
       touchLock();
+      if (due()) { await refresh(); touchLock(); if (dead) continue; } // the read can take LS_TIMEOUT_MS
       const started = Date.now();
-      wake = false;
       const r = pass(live);
       touchLock();
       if (r.tracked === 0) {
@@ -230,9 +247,13 @@ export async function run({ watch = watchLive, idleExitMs = IDLE_EXIT_MS, tickMs
         await sleep(tickMs);
         if (!owns()) return;
         if (t % 5 === 0) touchLock();
-        if (dead) break;
         if (idleSince !== null && Date.now() - idleSince >= idleExitMs) break; // the next pass decides the exit
-        if (!r.rateLimit && (wake || lastRequest() > started)) break;
+        if (!r.rateLimit && lastRequest() > started) break; // a trigger: the next pass reads the set first
+        // the timer read: at most once per window; a changed set runs a pass now, except during a backoff
+        if (Date.now() - lastRead >= setRefreshMs) {
+          const changed = await refresh();
+          if (dead || (changed && !r.rateLimit)) break;
+        }
         // the cheap change check: never during a rate-limit backoff, never with nothing tracked
         if (nst.on && !r.rateLimit && r.tracked > 0 && Date.now() >= nst.nextAt) {
           const c = notify(nst, r.urls);
@@ -242,7 +263,7 @@ export async function run({ watch = watchLive, idleExitMs = IDLE_EXIT_MS, tickMs
       }
     }
   } finally {
-    w.stop();
+    try { inflight?.kill('SIGKILL'); } catch { /* gone */ }
     if (!cooldown) release();
   }
 }

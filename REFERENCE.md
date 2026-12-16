@@ -230,8 +230,9 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   is taken over when its process is gone or it has not been refreshed for a minute). "The machine" is one kit state
   folder: the lock, the trigger and the lists live under `KIT_STATE_DIR`, which the kit runner sets for every hook,
   render and `$KIT_BIN` tool. A script run straight from the kit's `live/` folder falls back to the XDG data folder
-  and gets a poller of its own there, so run the tools through `$KIT_BIN`. The poller follows
-  `dch --ls-json --follow` and reads only the live sessions' lists (a row's `claude_session_id` is the session, `name`
+  and gets a poller of its own there, so run the tools through `$KIT_BIN`. The poller keeps no dch child: it runs
+  a one-shot `dch --ls-json` before a pass and at most every 30 s while it sleeps (at once after a trigger; a read
+  that hangs past 10 s is killed and the previous set stays), and reads only the live sessions' lists (a row's `claude_session_id` is the session, `name`
   its `DCH_SESSION`), so an ended session's list, or the one a session had before `/clear`, is not polled. Each pass
   reads every open pull request of every live session once, deduped by URL, in one batched GraphQL call per host (50
   pull requests per call at most; an error on one pull request leaves the others' answers in place), writes each
