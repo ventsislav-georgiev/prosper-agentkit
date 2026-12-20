@@ -211,7 +211,7 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   `$CLAUDE_CONFIG_DIR/projects` (else `~/.claude/projects`), Prosper's ccpool files from `$PROSPER_CCPOOL_DIR` (else
   `~/Library/Application Support/Prosper/agentpool` (`ccpool` before Prosper's rename)) and the ledger as `todo.py` finds it (`LEDGER_DB` wins), opened
   read-only; a missing ledger is reported, never created. `rules/daily-review-prompt.md` is a daily review prompt to
-  give a spend session.
+  give a spend session. `seed/REVIEW.md.example` is an optional review template (failure, file:line evidence, nit cap, skip CI) for a repo to copy as REVIEW.md; never loaded or written by the kit.
 - `dch-bridge`: the kit's Claude Code to dch integration point, run with `node`. It is Claude Code's status line
   because that is the hook Claude Code calls on every update with the live session. It prints one line: the model's
   display name and effort level (`model.display_name`, `effort.level` from the stdin payload) as dim text, then a coloured
@@ -283,10 +283,11 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   written yet (a new session) has nothing to scan, and the open PRs are still asked about and pushed. A `cd ~user`
   before the create is not followed, here or in `prs-add`. A create whose
   output lost its URL is resolved by the same rules as the `prs-add` hook. Needs `dch-bridge`.
-- `guard-examples`: copies `removeguard.conf.example`, `prodguard.conf.example`, `autologin.toml.example` and
-  `settings-recommended.example.json` into the kit's config folder once. They are examples only: the guards read
+- `guard-examples`: copies `removeguard.conf.example`, `prodguard.conf.example`, `autologin.toml.example`,
+  `settings-recommended.example.json` and `REVIEW.md.example` into the kit's config folder once. They are examples only: the guards read
   `removeguard.conf` and `prodguard.conf` (and `autologin` reads `autologin.toml`), never the examples, and nothing reads the settings example (see
-  Recommended settings below).
+  Recommended settings below). `REVIEW.md.example` is a review template a person may copy into a repo as REVIEW.md; the kit
+  never writes it into a repo.
 - `workers`: installs six agent files into `~/.claude/agents/`: `worker-haiku.md` (read-only), `worker-sonnet-low.md`,
   `worker-sonnet-medium.md` and `worker-opus-low.md`, `-medium` and `-high`. Each is the
   general-purpose agent with its model, effort and tools pinned. They run without the CLAUDE.md files and call the

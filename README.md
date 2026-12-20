@@ -284,7 +284,7 @@ Everything reads only.
 | `prodguard-tools`, `-hook`, `-rules` | guarded cloud CLIs, a hook denying the ways around them, and the matching rules |
 | `compactguard-hook`, `-rules` | a `PreCompact` hook that caps the summary, and the matching rules |
 | `deny-system`, `deny-secrets`, `ask-destructive-gh`, `allow-readonly`, `allow-git`, `allow-build`, `allow-network` | permission rules in `~/.claude/settings.json`; rules you already have stay |
-| `guard-examples` | example config files for the guards and recommended settings |
+| `guard-examples` | example config files for the guards, recommended settings and a REVIEW.md template, copied into the kit's config folder |
 | `stuckguard-tools`, `-hook`, `-allow` | `stuckguard`, which runs a build or test command with a hard deadline and wakes its caller when the command goes quiet, a hook that arms it on build and test commands, and the allow rule for that arm statement |
 | `callbudget-hook` | a hook that reminds a `worker-*` subagent to hand off from its 60th tool call and denies all but the handoff from its 80th |
 | `slack-tools` | `slack-say.py` |

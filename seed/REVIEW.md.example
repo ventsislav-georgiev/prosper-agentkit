@@ -1,0 +1,28 @@
+# REVIEW.md
+
+An optional template: copy it into a repo as REVIEW.md and edit it. The kit never writes it into a repo, and it is
+not loaded unless a review reads it.
+
+## What failure means
+
+A review fails a change when it is wrong, unproven or out of scope: a defect, a missing test for new behaviour, a
+claim without evidence, or work that quietly narrows the done-condition. Style and naming are Nits and never fail it.
+
+## Evidence
+
+Cite file:line for every finding, and say how you know (a test run, a command output, a line read). A finding
+without evidence is a guess; leave it out or mark it as a question.
+
+## Nits
+
+Report style and naming as Nit, at most five per review, because an author fixes every nit it is shown and each fix
+invites another round. Correctness and evidence findings are not capped.
+
+## Skip what CI covers
+
+Formatting, lint, type checks and anything else a CI job already fails on need no comment: CI will say it.
+
+## Re-reviews
+
+A re-review covers only what changed since the last round, plus the findings it closes. After three rounds without
+convergence, stop and split the change or ask the owner, rather than running a fourth.

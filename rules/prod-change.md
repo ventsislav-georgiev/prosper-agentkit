@@ -13,6 +13,5 @@ This is for a change you judge medium or high risk, or one that hits a trigger b
   a snapshot or export taken right before the apply, and the restore step, checked where you can.
 - If it goes wrong: flag off or revert first, then fix, then repair the data.
 - Never arm or merge a `risk:high` PR yourself; ask the operator with `todo.py ask`, the checklist and the PR link, and
-  let them merge. `pr-watch.sh` never merges one (nor a PR touching a `migration/`, `migrations/`, `migrate/`, `prod/` or
-  `production/` folder): it logs one `ask the operator:` line and keeps watching until they merge or close it. A
-  `risk:medium` PR with no `## Rollback` heading ends the watch with exit 3 until you add one.
+  let them merge. `pr-watch.sh` never merges one (nor one touching a migrations or prod folder): it logs one
+  `ask the operator:` line and keeps watching. A `risk:medium` PR with no `## Rollback` heading ends the watch with exit 3.
