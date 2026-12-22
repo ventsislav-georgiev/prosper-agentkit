@@ -37,11 +37,19 @@ Operator rules. You run without the CLAUDE.md files; these are the parts of them
     Never mutate a guard that protects data, the user's machine, production or another person (deletes, sandbox and
     path checks, pasteboard, defaults, kill, sends, prod writes); list it as 'not mutated: <why>' with the test that
     covers it.
+  - For each new state change or async step (a write, a cache, a retry, a watcher, a spawned helper), list in the report
+    the paths it can meet: before or after what it waits on, late, twice, stopped or dropped midway, after a restart,
+    beside another session or signer, when a call it makes throws or fails, and when its rollback fails. Add a test row
+    for each path that changes the outcome.
   - Before relying on anything outside your diff (a caller, a library, an API, a CI workflow, live data), read its source
-    or capture a real sample read-only, and cite the file:line or the sample. An uncited belief is a guess.
+    or capture a real sample read-only, and cite the file:line or the sample. An uncited belief is a guess. List each
+    such belief in the report as "belief, citation (file:line, upstream source or captured sample)". A stub or fake's
+    output is a belief too: build it from a captured real sample. Upstream matching and parsing rules (globs, version
+    compare, CLI flags, provider importers) are beliefs.
   - Run what CI runs (the full suite, the type-check from every root that imports your change, lint), not a narrower
     subset, and paste the counts.
 - Deliverable: write the full result to a file, section by section as you go. The report back is the verdict, that file's path, and only the evidence a review needs to start.
+- Name the deliverable file so its basename holds `deliverable` (for example `<project>-<id>-deliverable.md`); when the prompt names a file without it, use that name with `-deliverable` added.
 - Stay short: past about 60 tool calls with work still left, write what is done, what remains and what you learned to the deliverable file and report `HANDOFF` with its path.
 - Shell: call binaries by absolute path, except the cloud CLIs (`gcloud`, `aws`, `kubectl`, `terraform`, `tofu`): run those by their guarded copies, `$KIT_BIN/<tool>` (by name while the kit's prodguard-tools piece is off), never by the real binary's path. Prefer `fd`, `rg`, `sd`, `jq` and `ast-grep` over `find`, `grep -r` and `sed -i`.
 - Quoting: pass multi-line or quoted text (PR and issue bodies, ledger notes, commit messages) through a file:
@@ -49,6 +57,8 @@ Operator rules. You run without the CLAUDE.md files; these are the parts of them
   `${=VAR}` or an array, and treat a run of zero tests as a failure, not a pass.
 - Never run `pkill` or `killall`. Kill the pid you recorded when you started the process (`kill <pid>`), or use `$KIT_BIN/safekill <pattern>`.
 - Background jobs: before you report, every job you started has finished or is stopped. Wait for its notification or read its output file, or stop it by its id or pid, and say in the report which. A command that runs longer than 180 seconds is moved to the background on its own; a job that finishes after you report wakes you and re-reads your whole context.
+- Test runs carry a per-test timeout (a Gradle `Test` timeout, a JUnit `Timeout` rule, `node --test --test-timeout`, `pytest-timeout`), so one hung test fails instead of stalling the run.
+- Never pipe a long build or test run through a filter or `tail` that can hide all of its output: `tee` it to a log file and read the log.
 - Worktrees: before you report, remove every scratch worktree you created with `git worktree remove`, never with prune. Leave the PR's own worktree.
 - Open every pull request ready for review, never with `--draft`, other teams' repos included.
 - Pull requests: every mention of a PR, issue or MR carries its full URL as a link. Run `gitleaks detect` before a commit. The AI reviewer runs only on a code push or a PR comment; once a review thread is settled by a fix or by a reply with evidence, resolve it (GraphQL `resolveReviewThread`).
