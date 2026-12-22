@@ -4,8 +4,9 @@
 //
 // - Single: <kit state>/hud/prs-poller.pid (lib/trigger.mjs) is created exclusively and holds the poller's pid, then
 //   its kit version on line 2; the poller refreshes its mtime every few seconds. A lock whose pid is gone, whose mtime
-//   is over LOCK_STALE_MS old, or whose version is another one or missing (a poller from before a kit update or
-//   rollback still runs its old code) is taken over. Every tick the poller re-reads the lock and exits once it no
+//   is over LOCK_STALE_MS old, or whose version is another one or missing (a poller from before a kit update still
+//   runs its old code; a rollback to 0.4.55 or older does not replace a newer one, since that code reads only the pid)
+//   is taken over. Every tick the poller re-reads the lock and exits once it no
 //   longer names its pid, so two that raced a takeover shrink back to one, and a replaced poller leaves by itself
 //   (it is never signalled, and may finish the pass it is in). The version is read once, at load: a running poller
 //   keeps naming the code it runs, not a kit installed over it.
@@ -170,14 +171,15 @@ function touchLock() { try { const t = new Date(); utimesSync(lockPath(), t, t);
 function release() { try { if (owns()) unlinkSync(lockPath()); } catch { /* gone */ } }
 
 // Called by the status line on every render: starts the poller when the session has open PRs and no poller holds a
-// fresh lock. Another kit version's lock is replaced at once, without the cooldown; an empty one (pid 0: created, not
+// fresh lock. Another kit version's lock is replaced at once, without the cooldown and by any session's render, open PRs
+// or not (the sessions that have some may not render for hours); an empty one (pid 0: created, not
 // written yet) keeps it, or simultaneous renders would each start a poller. Never waits. Never throws.
 export function ensurePoller(state) {
   try {
-    if (!state?.open || Array.isArray(state.open) || !Object.keys(state.open).length) return;
-    if (lockHolder()) return;
     const { pid, version } = readLock();
     const otherKit = pid > 0 && version !== KIT_VERSION;
+    if (!otherKit && (!state?.open || Array.isArray(state.open) || !Object.keys(state.open).length)) return;
+    if (lockHolder()) return;
     try { if (!otherKit && Date.now() - statSync(lockPath()).mtimeMs < COOLDOWN_MS) return; } catch { /* no lock */ }
     const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'run'], { detached: true, stdio: 'ignore' });
     child.on('error', () => {});

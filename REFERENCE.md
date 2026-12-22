@@ -228,7 +228,7 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   The status line never asks `gh` itself. Inside dch, a render of a session with open pull requests only makes sure the
   one PR poller for the machine runs (`dch-bridge/poller.mjs`, started detached; `hud/prs-poller.pid` keeps it single and
   is taken over when its process is gone, it has not been refreshed for a minute, or it names another kit version or
-  none: after a kit update the next render starts a new poller, and the old one exits by itself). "The machine" is one kit state
+  none: after a kit update the next render of any session starts a new poller, and the old one exits by itself). "The machine" is one kit state
   folder: the lock, the trigger and the lists live under `KIT_STATE_DIR`, which the kit runner sets for every hook,
   render and `$KIT_BIN` tool. A script run straight from the kit's `live/` folder falls back to the XDG data folder
   and gets a poller of its own there, so run the tools through `$KIT_BIN`. The poller keeps no dch child: it runs
