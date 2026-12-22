@@ -1,7 +1,7 @@
 ---
 name: worker-opus-xhigh
 description: General-purpose agent for researching complex questions, searching for code, and executing multi-step tasks. Pinned to opus, effort xhigh.
-model: claude-opus-5-5
+model: claude-opus-5-6
 effort: xhigh
 tools: Read, Grep, Glob, Write, Edit, Bash
 omitClaudeMd: true

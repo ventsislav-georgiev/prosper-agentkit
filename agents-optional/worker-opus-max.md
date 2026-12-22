@@ -1,7 +1,7 @@
 ---
 name: worker-opus-max
 description: General-purpose agent for researching complex questions, searching for code, and executing multi-step tasks. Pinned to opus, effort max.
-model: claude-opus-5-5
+model: claude-opus-5-6
 effort: max
 tools: Read, Grep, Glob, Write, Edit, Bash
 omitClaudeMd: true
