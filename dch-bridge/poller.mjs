@@ -2,10 +2,13 @@
 // The one PR poller for the whole machine (prosper #2528 steps 1 to 5). `node poller.mjs run` is the process;
 // the status line starts it (ensurePoller) and never waits on it.
 //
-// - Single: <kit state>/hud/prs-poller.pid (lib/trigger.mjs) is created exclusively and holds the poller's pid; the
-//   poller refreshes its mtime every few seconds. A lock whose pid is gone or whose mtime is over LOCK_STALE_MS old is
-//   taken over. Every tick the poller re-reads the lock and exits once it no longer names it, so two that raced a
-//   takeover shrink back to one.
+// - Single: <kit state>/hud/prs-poller.pid (lib/trigger.mjs) is created exclusively and holds the poller's pid, then
+//   its kit version on line 2; the poller refreshes its mtime every few seconds. A lock whose pid is gone, whose mtime
+//   is over LOCK_STALE_MS old, or whose version is another one or missing (a poller from before a kit update or
+//   rollback still runs its old code) is taken over. Every tick the poller re-reads the lock and exits once it no
+//   longer names its pid, so two that raced a takeover shrink back to one, and a replaced poller leaves by itself
+//   (it is never signalled, and may finish the pass it is in). The version is read once, at load: a running poller
+//   keeps naming the code it runs, not a kit installed over it.
 // - Watch set: the live sessions from a one-shot `dch --ls-json` (one array line, then dch exits; no long-lived child,
 //   Prosper keeps its own follow). It is read before a pass when SET_REFRESH_MS has passed or a trigger stamp is newer
 //   than the last read, and, while the poller sleeps, at most once per SET_REFRESH_MS; a read that finds a different
@@ -59,6 +62,11 @@ export const LS_TIMEOUT_MS = 10_000;  // a dch that has not answered by then is 
 const PASS_BUDGET_MS = 40_000; // gh calls of one pass; well inside LOCK_STALE_MS, since they block the lock's refresh
 
 const SID = /^[0-9A-Za-z-]{1,64}$/;
+
+// The version of the kit this code came from (../extension.toml), read once: see Single above.
+const KIT_VERSION = (() => {
+  try { return /^version\s*=\s*"([^"]+)"/m.exec(readFileSync(new URL('../extension.toml', import.meta.url), 'utf8'))[1]; } catch { return 'unknown'; }
+})();
 
 /* ---------- interval ---------- */
 // ms until the next pass. `prs`: the open PR records after the last pass (ci, changedAt); `lastEventAt`: the last
@@ -121,14 +129,21 @@ export function readLive({ cmd = 'dch', args = ['--ls-json'], timeoutMs = LS_TIM
 }
 
 /* ---------- lock ---------- */
-const readPid = () => { try { return Number.parseInt(readFileSync(lockPath(), 'utf8'), 10) || 0; } catch { return 0; } };
-// The pid of a running poller holding a fresh lock, else 0.
+// { pid, version } of the lock; pid 0 when there is none or it is not written yet, version '' when it names none.
+const readLock = () => {
+  try {
+    const [pid, version = ''] = readFileSync(lockPath(), 'utf8').split('\n');
+    return { pid: Number.parseInt(pid, 10) || 0, version };
+  } catch { return { pid: 0, version: '' }; }
+};
+// The pid of a running poller of this kit version holding a fresh lock, else 0.
 export function lockHolder(now = Date.now()) {
   let pid = 0;
   try {
     const age = now - statSync(lockPath()).mtimeMs;
-    pid = readPid();
-    if (pid <= 0 || age > LOCK_STALE_MS) return 0;
+    const lock = readLock();
+    pid = lock.pid;
+    if (pid <= 0 || lock.version !== KIT_VERSION || age > LOCK_STALE_MS) return 0;
     process.kill(pid, 0);
     return pid;
   } catch (e) {
@@ -140,7 +155,7 @@ function acquire() {
   for (let i = 0; i < 2; i++) {
     try {
       const fd = openSync(lockPath(), 'wx', 0o600);
-      writeSync(fd, `${process.pid}\n`);
+      writeSync(fd, `${process.pid}\n${KIT_VERSION}\n`);
       closeSync(fd);
       return true;
     } catch (e) {
@@ -150,17 +165,20 @@ function acquire() {
   }
   return false;
 }
-const owns = () => readPid() === process.pid;
+const owns = () => readLock().pid === process.pid;
 function touchLock() { try { const t = new Date(); utimesSync(lockPath(), t, t); } catch { /* owns() catches a lost lock */ } }
 function release() { try { if (owns()) unlinkSync(lockPath()); } catch { /* gone */ } }
 
 // Called by the status line on every render: starts the poller when the session has open PRs and no poller holds a
-// fresh lock. Two stats and a kill(0); never waits. Never throws.
+// fresh lock. Another kit version's lock is replaced at once, without the cooldown; an empty one (pid 0: created, not
+// written yet) keeps it, or simultaneous renders would each start a poller. Never waits. Never throws.
 export function ensurePoller(state) {
   try {
     if (!state?.open || Array.isArray(state.open) || !Object.keys(state.open).length) return;
     if (lockHolder()) return;
-    try { if (Date.now() - statSync(lockPath()).mtimeMs < COOLDOWN_MS) return; } catch { /* no lock */ }
+    const { pid, version } = readLock();
+    const otherKit = pid > 0 && version !== KIT_VERSION;
+    try { if (!otherKit && Date.now() - statSync(lockPath()).mtimeMs < COOLDOWN_MS) return; } catch { /* no lock */ }
     const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'run'], { detached: true, stdio: 'ignore' });
     child.on('error', () => {});
     child.unref();

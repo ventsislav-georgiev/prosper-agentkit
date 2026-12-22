@@ -1,5 +1,6 @@
 // The PR poller's files in <kit state>/hud/ (poller.mjs has the whole design):
-//   prs-poller.pid      the single poller's lock: its pid, mtime refreshed every few seconds while it runs
+//   prs-poller.pid      the single poller's lock: its pid, then its kit version on line 2 (another version's lock is taken
+//                       over); mtime refreshed every few seconds while it runs
 //   prs-poller.trigger  the wake-up seam: requestPass() stamps it, and a sleeping poller whose last pass started before
 //                       that stamp runs the next pass at once (rate-limit backoff still wins)
 // Kept apart from poller.mjs so prs.mjs (which the poller imports) can request a pass without a circular import.
