@@ -1,7 +1,7 @@
 ---
 name: worker-sonnet-medium
-description: General-purpose agent for researching complex questions, searching for code, and executing multi-step tasks. Pinned to sonnet 5.5, effort medium.
-model: claude-sonnet-5-5
+description: General-purpose agent for researching complex questions, searching for code, and executing multi-step tasks. Pinned to sonnet 5.6, effort medium.
+model: claude-sonnet-5-6
 effort: medium
 tools: Read, Grep, Glob, Write, Edit, Bash
 omitClaudeMd: true

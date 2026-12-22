@@ -1,7 +1,7 @@
 ---
 name: worker-sonnet-low
-description: General-purpose agent for researching complex questions, searching for code, and executing multi-step tasks. Pinned to sonnet 5.5, effort low.
-model: claude-sonnet-5-5
+description: General-purpose agent for researching complex questions, searching for code, and executing multi-step tasks. Pinned to sonnet 5.6, effort low.
+model: claude-sonnet-5-6
 effort: low
 tools: Read, Grep, Glob, Write, Edit, Bash
 omitClaudeMd: true
