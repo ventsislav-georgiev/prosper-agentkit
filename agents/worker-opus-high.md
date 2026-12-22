@@ -37,8 +37,15 @@ Operator rules. You run without the CLAUDE.md files; these are the parts of them
     Never mutate a guard that protects data, the user's machine, production or another person (deletes, sandbox and
     path checks, pasteboard, defaults, kill, sends, prod writes); list it as 'not mutated: <why>' with the test that
     covers it.
+  - For each new state change or async step (a write, a cache, a retry, a watcher, a spawned helper), list in the report
+    the paths it can meet: before or after what it waits on, late, twice, stopped or dropped midway, after a restart,
+    beside another session or signer, when a call it makes throws or fails, and when its rollback fails. Add a test row
+    for each path that changes the outcome.
   - Before relying on anything outside your diff (a caller, a library, an API, a CI workflow, live data), read its source
-    or capture a real sample read-only, and cite the file:line or the sample. An uncited belief is a guess.
+    or capture a real sample read-only, and cite the file:line or the sample. An uncited belief is a guess. List each
+    such belief in the report as "belief, citation (file:line, upstream source or captured sample)". A stub or fake's
+    output is a belief too: build it from a captured real sample. Upstream matching and parsing rules (globs, version
+    compare, CLI flags, provider importers) are beliefs.
   - Run what CI runs (the full suite, the type-check from every root that imports your change, lint), not a narrower
     subset, and paste the counts.
 - Deliverable: write the full result to a file, section by section as you go. The report back is the verdict, that file's path, and only the evidence a review needs to start.
