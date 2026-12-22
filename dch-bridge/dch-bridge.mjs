@@ -2,15 +2,16 @@
 // The Prosper Agent Kit's `dch-bridge` piece: Claude Code's status line. Claude Code runs it through the kit runner, so
 // KIT_STATE_DIR names the kit's state folder. It prints one line: the model and effort as text, then an icon and a
 // number each for the session's open PRs, open questions and schedules (statusLine below). It runs as the status line
-// also because that is what Claude Code re-runs on every render of every session: each run pushes the session's PRs to
-// dch (lib/meta.mjs). It never reads gh: for a session inside dch it only makes sure the one shared PR poller runs
-// (poller.mjs ensurePoller); outside dch it starts a detached one-session read when the state is a minute old (prs.mjs).
+// also because that is what Claude Code re-runs on every render of every session: each run pushes the session's PRs,
+// model and effort to dch (lib/meta.mjs). It never reads gh: for a session inside dch it only makes sure the one shared
+// PR poller runs (poller.mjs ensurePoller); outside dch it starts a detached one-session read when the state is a
+// minute old (prs.mjs).
 // `dch-bridge.mjs --refresh --session <dch session> [--sid <id>] [--transcript <path>]` is the other entry: the X-ray
 // PRs tab's Refresh button (kit command prs.refresh, through the prs-refresh tool). It runs once and exits (refresh.mjs).
 import { readFileSync } from 'node:fs';
 import { isatty } from 'node:tty';
 import { heartbeatAge } from './lib/heartbeat.mjs';
-import { pushMeta } from './lib/meta.mjs';
+import { noteClaude, pushMeta } from './lib/meta.mjs';
 import { ensurePoller } from './poller.mjs';
 import { load, prMeta, refreshIfStale } from './prs.mjs';
 import { xrayCounts } from './xray.mjs';
@@ -53,6 +54,7 @@ if (process.argv[2] === '--refresh') {
   const sid = process.env.CLAUDE_CODE_SESSION_ID || input?.session_id;
   // One state read serves both jobs; load() returns an empty state for a missing or invalid sid.
   const state = load(sid);
+  noteClaude(sid, input); // before the push, which carries what it stored
   pushMeta(sid, state);
   // inside dch the shared poller reads the PRs (it sees the session through dch --ls-json); outside, nothing would
   if (process.env.DCH_SESSION) ensurePoller(state); else refreshIfStale(sid, state);

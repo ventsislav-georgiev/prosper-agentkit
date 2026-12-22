@@ -187,8 +187,8 @@ The session checks its watchers are alive about every 5 minutes.
 The kit's link from Claude Code to dch. It runs as Claude Code's status line, because that is the hook Claude Code
 calls on every update with the live session. It prints one line: the model and effort, then an icon and a number for
 the session's open pull requests, open questions and schedules (a count of 0 is left out). Each run also pushes the
-session's pull requests (open ones and the merged count) to dch with `dch --meta`, where Prosper shows them, and keeps
-their state fresh from `gh` in the background. `prs-hook` adds a pull request when `gh pr create` prints one.
+session's pull requests (open ones and the merged count), model and effort to dch with `dch --meta` for Prosper, and keeps
+the pull requests' state fresh from `gh` in the background. `prs-hook` adds a pull request when `gh pr create` prints one.
 
 #### MCP bridge
 
@@ -275,7 +275,7 @@ Everything reads only.
 | `lean-code-rules` | the same lean-code rules for your own sessions |
 | `prod-change-rules` | a risk label, a rollback plan and a backup for medium- and high-risk changes that reach production (low risk needs nothing); `pr-watch.sh` never merges a high-risk PR and asks for the operator |
 | `ledger-tools` | `todo.py` and `memory.py` over one SQLite database |
-| `dch-bridge` | a one-line status line (model, effort, open PRs, questions, schedules) that pushes the session's pull requests to dch |
+| `dch-bridge` | a one-line status line (model, effort, open PRs, questions, schedules) that pushes the session's pull requests, model and effort to dch |
 | `ledger.stats` command | Ledger Stats, a Prosper window over `todo.py stats --json`: KPI tiles, a trends chart, per-tier and per-project tables (needs System Access for the kit and `ledger-tools` on) |
 | `prs-hook` | feeds pull requests from `gh pr create` to `dch-bridge` |
 | `monitors-tools` | `pr-watch.sh`, `gh-run-watch.sh`, `k8s-deploy-watch.sh` and `heartbeat-watch.sh` |
