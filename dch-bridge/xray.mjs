@@ -4,7 +4,7 @@
 // `<kit state>/hud/xray-<sid>.json` ({"dch":"<DCH_SESSION>","questions":N,"schedules":N}, a count left out when its read
 // failed; mtime = the last refresh) and, when that is older than 30 s or names another dch session, starts one detached
 // `xray.mjs refresh <sid> <DCH_SESSION>`. The lock `xray-<sid>.lock` (created exclusively, ignored once 30 s old) keeps
-// concurrent renders from starting several.
+// concurrent renders from starting several. Once a day the refresher also removes old files from hud/ (lib/prune.mjs).
 import { execFileSync, spawn } from 'node:child_process';
 import {
   closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
@@ -12,6 +12,7 @@ import {
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { kitStateDir } from './lib/config-dir.mjs';
+import { pruneHud } from './lib/prune.mjs';
 
 const STALE_MS = 30_000;
 const SID = /^[0-9A-Za-z-]{1,64}$/;
@@ -111,5 +112,8 @@ function isMain() {
 
 if (isMain()) {
   const [, , cmd, sid, dch] = process.argv;
-  if (cmd === 'refresh' && SID.test(sid ?? '') && DCH.test(dch ?? '')) refresh(sid, dch);
+  if (cmd === 'refresh' && SID.test(sid ?? '') && DCH.test(dch ?? '')) {
+    refresh(sid, dch);
+    pruneHud();
+  }
 }

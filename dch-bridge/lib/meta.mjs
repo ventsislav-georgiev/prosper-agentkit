@@ -40,11 +40,23 @@ const MODEL_MAX = 128, EFFORT_MAX = 32;
 const label = (v, max) => (typeof v === 'string' ? v.slice(0, max).replace(/[\p{Cc}\p{Cs}]/gu, '').trim() : '');
 const claudePath = (sid) => join(kitStateDir(), 'hud', `claude-${sid}.json`);
 
+// True when `name` is the dch session `full`. DCH_SESSION holds the name as given, but dch lists a name too long for its
+// socket path (the poller's `--ls-json` name) as its first bytes, '-' and 6 hex digits of the whole name's djb2 hash
+// (dch.c canon_name); `dch --meta` takes both. How many bytes are kept depends on the socket folder, so any count matches.
+function sameDch(full, name) {
+  if (full === name) return true;
+  const m = /^(.+)-([0-9a-f]{6})$/.exec(name);
+  if (!m || !full.startsWith(m[1])) return false; // no string there: throws, and readClaude reads that as no set
+  let h = 5381;
+  for (const b of Buffer.from(full)) h = (h * 33 + b) % 0x1000000;
+  return h.toString(16).padStart(6, '0') === m[2];
+}
+
 // The stored set as pushed, or null when there is none for this session under `dch` or any field is off.
 function readClaude(sid, dch) {
   try {
     const { dch: d, claude_session_id, model, effort, at } = JSON.parse(readFileSync(claudePath(sid), 'utf8'));
-    if (d !== dch || claude_session_id !== sid || !model || label(model, MODEL_MAX) !== model) return null;
+    if (!sameDch(d, dch) || claude_session_id !== sid || !model || label(model, MODEL_MAX) !== model) return null;
     if (effort !== undefined && (!effort || label(effort, EFFORT_MAX) !== effort)) return null;
     if (!Number.isSafeInteger(at) || at <= 0) return null;
     return { claude_session_id, model, effort, at }; // JSON.stringify leaves an undefined effort out

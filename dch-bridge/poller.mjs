@@ -14,7 +14,8 @@
 //   Prosper keeps its own follow). It is read before a pass when SET_REFRESH_MS has passed or a trigger stamp is newer
 //   than the last read, and, while the poller sleeps, at most once per SET_REFRESH_MS; a read that finds a different
 //   sid set runs a pass at once. A read that outlives LS_TIMEOUT_MS is killed (child.kill, never by a bare pid).
-//   A row's `claude_session_id` is the sid of prs-<sid>.json, `name` its DCH_SESSION; a row with no claude_session_id
+//   A row's `claude_session_id` is the sid of prs-<sid>.json, `name` its DCH_SESSION (shortened when
+//   very long: lib/meta.mjs sameDch); a row with no claude_session_id
 //   (no single Claude there) is skipped. Only those sids are read: a prs file of an ended session, or of the sid a
 //   live session had before /clear, is never polled. The poller acts only when that sid set changes (rows change on
 //   every activity tick). Once dch has answered, a read that times out or fails keeps the previous set. No dch on

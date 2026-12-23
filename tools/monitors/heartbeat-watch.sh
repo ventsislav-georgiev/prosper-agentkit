@@ -61,11 +61,12 @@ dur() {
 }
 
 check=
+[[ "${2:-}" == --check ]] && set -- --check "$1" "${@:3}" # either order: an owner named --check would start a watch
 [[ "${1:-}" == --check ]] && { check=1; shift; }
 project="${1:-}"
 owner="${2:-}"
-[[ "$project" =~ ^[0-9A-Za-z._-]{1,64}$ ]] || usage
-[[ -z "$owner" || "$owner" =~ ^[A-Za-z0-9_.-]+$ ]] || usage
+[[ "$project" =~ ^[0-9A-Za-z._-]{1,64}$ && "$project" != -* ]] || usage
+[[ -z "$owner" || ( "$owner" =~ ^[A-Za-z0-9_.-]+$ && "$owner" != -* ) ]] || usage
 [[ $# -le $((check ? 1 : 2)) ]] || usage
 interval=$(dur "${HEARTBEAT_WATCH_INTERVAL:-300}") && ((interval > 0)) || usage
 until_s=$(dur "${HEARTBEAT_WATCH_UNTIL:-4h}") && ((until_s > 0)) || usage

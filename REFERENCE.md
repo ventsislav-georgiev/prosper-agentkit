@@ -251,7 +251,9 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   `DCH_SESSION` the session is outside dch: when its state is older than a minute the render starts a detached read
   of that session alone (one batched call per host). It never waits on dch or `gh`. Without `DCH_SESSION` it pushes
   nothing. Its files (pull request state, the last push, the X-ray counts, the poller's lock and trigger) live in
-  `hud/` in the kit's state folder. It replaces your status line while it is on; Remove puts yours back.
+  `hud/` in the kit's state folder. Once a day the X-ray refresher removes the files of sessions idle for 60 days, except
+  those with an open (or unreadable) pull request list, and temporary files a crash left over a day ago. It replaces
+  your status line while it is on; Remove puts yours back.
 - `prs-hook`: a `PostToolUse` hook for `Bash` that feeds `dch-bridge`. When a `gh pr create` command
   finishes, each pull request URL (https, any host, then owner, repo, `pull` and the number) it printed is added to the
   session's list; anything else adds nothing. Only a call that runs `gh pr create` as a command counts: output printed by
@@ -487,7 +489,7 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   with none), so re-arming never stacks watchers. Arming holds a lock (`<session>.<project>.lock`, a folder; one
   older than 5 s is a crashed arm's and is broken) around the live-pid check and the pid-file write, so two starts at
   the same instant leave one watcher and one follower. A TERM, INT or HUP writes the result at once (the sleep runs
-  in the background and is stopped with it). `heartbeat-watch.sh --check <project>` exits 0 when one is live,
+  in the background and is stopped with it). `heartbeat-watch.sh --check <project>` (either order) exits 0 when one is live,
   1 when none is. It finds `todo.py` and `pr-watch.sh` in `KIT_BIN`, else next to itself in the kit.
   It is also the session's one notifier for its own detached PR watches, so a session keeps no `pr-watch.sh
   --follow` shell per PR. With `DCH_SESSION` set, each sweep also reads the `pr-watch/<owner>/<repo>/<n>.log` logs
