@@ -109,6 +109,23 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   for the same entry; estimated numbers carry `estimated` counts in `--json` (schema 1) and a `~` in text. `--hud`
   prints one line; `--spend` merges a spend-report entries file (default `$KIT_STATE_DIR/spend/entries.json`
   when present, else `spend: null`).
+  `todo.py search <text> [--project P] [--status S] [--since Nd|YYYY-MM-DD] [--limit 20]` finds the entries (title,
+  body) and questions (title, body, ruling) that hold every word of `<text>`, case-insensitive, with `%` and `_`
+  literal. It prints a JSON array, newest first: `kind` (`entry` or `question`), `project`, `id`, `status`, `title`,
+  `updated_at` (a question's ruling time, else when it was asked) and a one-line `snippet` around the first hit. When
+  the limit cuts the list, stderr says so with the total. Read-only: exit 4 when the ledger is missing, exit 2 for an
+  empty text.
+  `todo.py backup <file>` writes a copy of the ledger under a temporary name, checks it (it opens read-only, SQLite's
+  `integrity_check` is ok, no fewer entries, events, memories and questions than the ledger had) and only then renames
+  it to `<file>`; a failed check exits 1 and leaves `<file>` as it was. The first `plan` of a local day (not
+  `plan --no-stamp`) does the same to `backups/ledger-YYYY-MM-DD.sqlite3` beside the ledger and keeps the newest 7 files
+  with exactly such a name, and any that holds more entries or events than the new one (one `[BACKUP SHRANK]` line says
+  so); nothing else in that folder is deleted, except temporary files of a killed daily backup older than a day. With
+  the `ledger_backup_copy` setting the day's file is also copied to that folder, with the same keep-7 rule;
+  the folder is never created, and each machine needs its own, since the names are the same. A failure
+  prints one `[BACKUP FAILED] <reason>` or `[BACKUP COPY FAILED] <reason>` line, never fails the plan, and the next
+  `plan` tries again. To restore, stop the writers and put a backup in the ledger's place, without the old `-wal` and
+  `-shm` files.
   Each memory has a scope: `operator` (a ruling for every project), `repo` (its project's folder, the default and
   what every memory written before scopes became) or `session` (one named session's lane, with the writer's
   `DCH_SESSION` in its `session` column). `memory.py write ... --scope operator|repo|session` sets it; without
@@ -569,7 +586,8 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   of a full-size week, 0 to 1, e.g. `*Team=0.154`) counts its points at that weight in the full-size totals of
   `spend-report.py points`, `accounts` and `stats`; a bare label leaves the account out of them. `ledger_db` is the ledger file
   `todo.py`, `memory.py` and the Ledger Stats view use (it reaches them as `KIT_LEDGER_DB`; `LEDGER_DB` in a shell
-  still wins). All are empty or a plain default until you set them.
+  still wins). `ledger_backup_copy` is a second folder, meant to be on another disk, for a copy of each daily ledger
+  backup (`KIT_LEDGER_BACKUP_COPY`). All are empty or a plain default until you set them.
 - Switch off any piece you do not want on the install sheet; a piece that needs it goes off with it.
 - Run your own script before or after any hook or tool: put an executable file named `<name>.pre` or `<name>.post` in
   `~/.config/prosper-agentkit/hooks/`. `<name>` is the piece id for a hook or the status line (`killguard-hook`,

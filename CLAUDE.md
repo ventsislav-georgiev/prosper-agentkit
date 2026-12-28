@@ -79,6 +79,7 @@ at the end: a crashed session must lose nothing.
   reapply. The writer is the session's name (`DCH_SESSION`); `LEDGER_ACTOR=<name>` or `--actor <name>` overrides it.
 - `todo.py list <project>` is the live queue in work order, top is next. Reorder with `todo.py move <project> <id>
   (--before <id> | --after <id> | --top | --bottom) --note '<why>' --expect-version <v>`.
+- Find an entry or a question by its text with `todo.py search '<words>' [--project <project>]`, never with SQL.
 - Questions for the operator: `todo.py ask <project> OQ-<n> --title '<question>' --body '<what it blocks>'`,
   answered with `todo.py rule <project> OQ-<n> '<ruling>'`; `todo.py questions <project> --status OPEN` lists them.
 - Record recurring jobs (daily ticks, digests, the heartbeat) with `todo.py schedule add <project> <name> --cron
@@ -139,6 +140,10 @@ reprioritised, and every one stays planned and pending until it is done.
     most (a worker fixes every nit it is shown), while correctness and evidence findings have no cap; a re-review
     covers what changed since the last round plus the findings it closes; after three rounds on one PR or entry
     without convergence, stop the loop and split the entry or ask the operator, not a fourth round.
+  - You review yourself: you know more about the entry than a worker can. Hand a review to a `worker-opus-high` only
+    after the second failed review of the same entry, or when the diff is over about 80k tokens and cannot be split.
+    It returns findings; the verdict stays yours. Work that a safeguard stopped or a permission rule denied goes to
+    the operator, never to a worker.
   - Pass: the entry stays IN PROGRESS until the merge closes it. When the deliverable is a PR, arm
     `pr-watch.sh --detach` in the same action (a worker's backgrounded processes die when it reports).
   - Fail: the entry stays IN PROGRESS; after the `--verdict fail` event, re-dispatch it to a fresh worker with the

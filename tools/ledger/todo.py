@@ -16,12 +16,16 @@ Reorder: todo.py move <project> <id> (--before <id> | --after <id> | --top | --b
 """
 
 import argparse
+import filecmp
 import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
+import time
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -401,7 +405,8 @@ def cmd_plan(args):
     """Everything not closed, one line each, in work order: what a status answer is built from.
     Flags: IDLE (IN PROGRESS, no write for --idle-days), UNBLOCKED (every blocker is closed),
     and each PARKED entry carries its park line, so a condition that has passed is readable.
-    --no-stamp (heartbeat-watch.sh's sweep) leaves the stamp alone: only a model's own plan proves the session ran."""
+    --no-stamp (heartbeat-watch.sh's sweep) leaves the stamp alone: only a model's own plan proves the session ran.
+    It makes no daily backup either."""
     if not args.no_stamp:
         stamp_heartbeat()
     db = connect()
@@ -456,6 +461,9 @@ def cmd_plan(args):
           "session's own name or one the operator asked for; take any other to the operator first (todo.py ask), "
           "never straight to CronCreate, and show a [SCHEDULE CHANGED] one (its prompt file was edited or is gone "
           "since the add) to the operator before re-arming it.")
+    if not args.no_stamp:
+        sys.stdout.flush()  # a second backup folder on a hung network disk must not hold back the plan's text
+        daily_backup(db)
 
 
 def get_entry(db, project, entry_id):
@@ -1092,7 +1100,7 @@ FROM questions WHERE status IN ('OPEN','ANSWERED','DROPPED') AND asked_at >= :s 
 
 
 def open_ro(path):
-    """Stats never write: no folder, no WAL switch, no schema script, no empty ledger on a fresh machine."""
+    """Stats and search never write: no folder, no WAL switch, no schema script, no empty ledger on a fresh machine."""
     if not path.is_file():
         print(f"error: no ledger at {path}", file=sys.stderr)
         raise SystemExit(4)
@@ -1403,18 +1411,21 @@ def stats_text(out):
     return "\n".join(lines)
 
 
+def parse_since(text, until):
+    m = re.fullmatch(r"(\d+)d", text)
+    if m:
+        return until - timedelta(days=int(m[1]))
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        usage_error("--since takes Nd (days back) or YYYY-MM-DD")
+
+
 def cmd_stats(args):
     if bool(args.project) == bool(args.all):
         usage_error("stats takes exactly one of <project> or --all")
     until = datetime.now(timezone.utc).replace(microsecond=0)
-    m = re.fullmatch(r"(\d+)d", args.since)
-    if m:
-        since = until - timedelta(days=int(m[1]))
-    else:
-        try:
-            since = datetime.strptime(args.since, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        except ValueError:
-            usage_error("--since takes Nd (days back) or YYYY-MM-DD")
+    since = parse_since(args.since, until)
     db = open_ro(DB)
     project = resolve(db, args.project) if args.project else None
     d = stats_collect(db, project, since, until)
@@ -1463,7 +1474,7 @@ def cmd_stats(args):
                       "asked": sum(1 for q in d["questions"] if q["at"][:10] == day),
                       "verdicts": len(vs), "fail": sum(v["verdict"] == "fail" for v in vs),
                       "estimated": any(v["estimated"] for v in vs) or land.get(day, [0, False])[1]})
-    label = args.since if m else f"since {args.since}"
+    label = args.since if args.since.endswith("d") else f"since {args.since}"
     out = {"schema": STATS_SCHEMA, "generated_at": until.isoformat(), "database": str(DB),
            "scope": {"projects": project or "all", "since": since.isoformat(timespec="seconds"),
                      "until": until.isoformat(), "days": round(days, 2), "by": args.by},
@@ -1482,12 +1493,175 @@ def cmd_projects(args):
           for r in db.execute("SELECT name, alias_of, paths FROM projects ORDER BY name")])
 
 
+SNIPPET = 200
+
+
+def cmd_search(args):
+    """Every word in one entry (title, body) or one question (title, body, ruling), newest first. Read-only."""
+    words = args.text.lower().split()
+    if not words:
+        usage_error("search needs some text")
+    if args.limit < 1:
+        usage_error("--limit takes 1 or more")
+    since = parse_since(args.since, datetime.now(timezone.utc)).isoformat(timespec="seconds") if args.since else None
+    db = open_ro(DB)
+    # An alias's questions are stored under the alias name, so take every name of the project's queue.
+    p = {"p": resolve(db, args.project) if args.project else None, "s": args.status, "since": since}
+    where = """ WHERE (:p IS NULL OR project IN (SELECT name FROM projects WHERE :p IN (name, alias_of)))
+                AND (:s IS NULL OR status = :s) AND (:since IS NULL OR updated_at >= :since)"""
+    hits = []
+    # shortcut: a question has no updated_at, so its ruling (else asking) time stands in; a later body edit does not
+    # count. Upgrade: an updated_at column on questions.
+    for kind, sql in (("entry", "SELECT project, entry_id AS id, status, title, updated_at, body AS text FROM entries"),
+                      ("question", """SELECT * FROM (SELECT project, qid AS id, status, title,
+                           COALESCE(answered_at, asked_at) AS updated_at, body || ' ' || ruling AS text FROM questions)""")):
+        # Matched here, not with LIKE: LIKE folds only ASCII case and reads % and _ as wildcards.
+        # shortcut: a full scan. Upgrade: an FTS5 table, once a search takes seconds.
+        for r in db.execute(sql + where, p):
+            text = " ".join(f"{r['title']} {r['text']}".split())
+            found = [text.lower().find(w) for w in words]
+            if min(found) < 0:
+                continue
+            start = max(0, min(found) - SNIPPET // 2)
+            hits.append({"kind": kind, **{k: r[k] for k in ("project", "id", "status", "title", "updated_at")},
+                         "snippet": text[start:start + SNIPPET]})
+    hits.sort(key=lambda h: h["updated_at"], reverse=True)
+    emit(hits[:args.limit])
+    if len(hits) > args.limit:
+        print(f"-- the newest {args.limit} of {len(hits)} hits; raise --limit or narrow the search", file=sys.stderr)
+
+
+BACKUP_KEEP = 7
+DAILY = re.compile(r"ledger-[0-9]{4}-[0-9]{2}-[0-9]{2}\.sqlite3")
+DAILY_TMP = re.compile(r"\." + DAILY.pattern + r"\.[0-9]+\.tmp(-journal|-wal|-shm)?")
+
+
+def row_counts(db):
+    have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    return {t: db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            for t in ("entries", "events", "memories", "questions") if t in have}  # memory.py makes `memories`
+
+
+def check_copy(path, live):
+    """Raise ValueError unless the copy is intact, opens read-only and holds at least the `live` row counts."""
+    # Not on the read-only connection: there SQLite 3.54 answers ok for a row that breaks its table's CHECK.
+    with closing(sqlite3.connect(path)) as db:
+        state = db.execute("PRAGMA integrity_check(1)").fetchone()[0]
+    if state != "ok":
+        raise ValueError(f"the copy failed integrity_check: {state}")
+    with closing(sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True)) as db:
+        got = row_counts(db)
+    for table, n in live.items():
+        if got.get(table, 0) < n:
+            raise ValueError(f"the copy has {got.get(table, 0)} {table} rows, the ledger had {n}")
+
+
+def tmp_for(target):
+    return target.parent / f".{target.name}.{os.getpid()}.tmp"
+
+
+def discard(tmp):
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        Path(f"{tmp}{suffix}").unlink(missing_ok=True)
+
+
+def write_backup(db, target):
+    """A checked copy of the ledger at `target`, or an exception and no change there."""
+    live = row_counts(db)
+    tmp = tmp_for(target)
+    try:
+        with closing(sqlite3.connect(tmp)) as dest:
+            db.backup(dest)
+            dest.execute("PRAGMA journal_mode=DELETE")  # a WAL file without its side files cannot be opened read-only
+        check_copy(tmp, live)
+        os.replace(tmp, target)
+    finally:
+        discard(tmp)
+
+
+def copy_backup(source, target):
+    """A byte-identical copy of a checked backup, compared after the write (no SQLite locks on a network disk)."""
+    tmp = tmp_for(target)
+    try:
+        with open(source, "rb") as src, open(tmp, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+        if not filecmp.cmp(source, tmp, shallow=False):
+            raise ValueError(f"the copy in {target.parent} differs from {source}")
+        os.replace(tmp, target)
+    finally:
+        discard(tmp)
+
+
+def drop_stale_tmp(folder):
+    """Temporary files a killed daily backup left behind, older than a day."""
+    for f in folder.iterdir():
+        try:
+            if DAILY_TMP.fullmatch(f.name) and f.stat().st_mtime < time.time() - 86400:
+                f.unlink()
+        except FileNotFoundError:
+            pass  # another plan's live temporary file, renamed since the listing
+
+
+def kept_rows(path):
+    """(entries, events) of a daily file: no command deletes either. (0, 0) when it cannot be read."""
+    try:
+        with closing(sqlite3.connect(f"file:{quote(str(path))}?mode=ro&immutable=1", uri=True)) as db:
+            got = row_counts(db)
+        return got.get("entries", 0), got.get("events", 0)
+    except sqlite3.Error:
+        return 0, 0
+
+
+def prune_backups(folder, new):
+    """Keep the newest BACKUP_KEEP daily files, and any that holds more than the `new` one: the ledger may have lost
+    rows, or be a fresh one, and seven days later no good copy would be left. Any other name, and any folder, is not
+    ours to delete."""
+    daily = sorted(f for f in folder.iterdir() if DAILY.fullmatch(f.name) and f.is_file())
+    now = kept_rows(new)
+    fuller = [f for f in daily if any(a > b for a, b in zip(kept_rows(f), now))]
+    for f in daily[:-BACKUP_KEEP]:
+        if f not in fuller:
+            f.unlink(missing_ok=True)
+    if fuller:
+        print(f"[BACKUP SHRANK] {fuller[-1]} holds more entries or events than today's backup; it is kept. Ask the operator.")
+
+
+def daily_backup(db):
+    """The first plan of a local day copies the ledger to backups/ beside it, then to KIT_LEDGER_BACKUP_COPY when set.
+    Best effort: a failure prints one line, never fails the plan, and the next plan tries again."""
+    name = f"ledger-{date.today().isoformat()}.sqlite3"
+    local = DB.parent / "backups" / name
+    second = os.environ.get("KIT_LEDGER_BACKUP_COPY")
+    label = "BACKUP"
+    try:
+        if not local.is_file():
+            local.parent.mkdir(exist_ok=True)
+            drop_stale_tmp(local.parent)
+            write_backup(db, local)
+            prune_backups(local.parent, local)
+        label = "BACKUP COPY"
+        if second and not (Path(second) / name).is_file():
+            if not Path(second).is_dir():
+                raise OSError(f"no folder {second}")
+            drop_stale_tmp(Path(second))
+            copy_backup(local, Path(second) / name)
+            prune_backups(Path(second), Path(second) / name)
+    except Exception as e:
+        print(f"[{label} FAILED] " + " ".join(str(e).split()))
+
+
 def cmd_backup(args):
     target = Path(args.file)
-    target.parent.mkdir(parents=True, exist_ok=True)
     source = connect()
-    with sqlite3.connect(target) as dest:
-        source.backup(dest)
+    if target.exists() and target.samefile(DB):
+        raise SystemExit("error: the backup file is the ledger itself")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write_backup(source, target)
+    except (OSError, sqlite3.Error, ValueError) as e:
+        raise SystemExit(f"error: backup failed: {e}")
     emit({"backup": str(target), "bytes": target.stat().st_size})
 
 
@@ -1520,7 +1694,7 @@ def parser():
     q.add_argument("project")
     q.add_argument("--idle-days", type=int, default=2)
     q.add_argument("--removed-days", type=int, default=14)
-    q.add_argument("--no-stamp", action="store_true", help="leave the heartbeat stamp alone (a watcher's sweep)")
+    q.add_argument("--no-stamp", action="store_true", help="leave the heartbeat stamp alone and make no daily backup (a watcher's sweep)")
     q.set_defaults(func=cmd_plan)
 
     q = sub.add_parser("get")
@@ -1658,7 +1832,15 @@ def parser():
 
     sub.add_parser("projects").set_defaults(func=cmd_projects)
 
-    q = sub.add_parser("backup")
+    q = sub.add_parser("search", help="read-only: entries and questions that hold every word of <text>, newest first, as JSON")
+    q.add_argument("text", help="words, in one argument; case-insensitive, each may be anywhere in the title, body or ruling")
+    q.add_argument("--project")
+    q.add_argument("--status", choices=STATUSES + ("ANSWERED", "NOTE"), help="ANSWERED and NOTE are question statuses")
+    q.add_argument("--since", help="last written in the last Nd (days) or since YYYY-MM-DD (00:00 UTC)")
+    q.add_argument("--limit", type=int, default=20)
+    q.set_defaults(func=cmd_search)
+
+    q = sub.add_parser("backup", help="write a checked copy of the ledger to <file>")
     q.add_argument("file")
     q.set_defaults(func=cmd_backup)
     return p

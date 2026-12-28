@@ -9,7 +9,8 @@ This kit installs six worker agents, each with its model, effort and tools pinne
   - `worker-sonnet-low` / `worker-sonnet-medium`: fully specified work that a test, build or script checks.
   - `worker-opus-medium`: the default for everything harder (multi-file changes, debugging with an unknown cause).
   - `worker-opus-low`: single-file, fully specified work that is too hard for Sonnet.
-  - `worker-opus-high`: the redo after a `medium` worker's review failed, never a first pick.
+  - `worker-opus-high`: the redo after a `medium` worker's review failed, or a review handed over (the kit's review
+    gate says when); never a first pick.
 - The worker does not see this conversation: give it everything in the prompt, and name the kit's bin folder as
   `KIT_BIN={{kit_bin}}` (its agent file calls the kit's tools through `$KIT_BIN`).
 - When your session's memory is a composed folder (`~/.claude/memory-sessions/<name>/`), name it as

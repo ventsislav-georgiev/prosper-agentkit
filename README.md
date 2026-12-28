@@ -46,7 +46,7 @@ Six agent files with model, effort and tools fixed, because the Agent tool has n
 | `worker-sonnet-low` / `-medium` | fully specified work that a test or build checks |
 | `worker-opus-medium` | the default for anything harder |
 | `worker-opus-low` | single-file work too hard for Sonnet |
-| `worker-opus-high` | the redo after a failed review, never a first pick |
+| `worker-opus-high` | the redo after a failed review, or a review handed over; never a first pick |
 
 - **Opt-in:** `worker-opus-xhigh` and `worker-opus-max` are not installed (unused for the whole worker trial). They are in
   the kit's `agents-optional/` folder; copy one into `~/.claude/agents/` to use it.
@@ -103,6 +103,11 @@ checks the supervisor's work before it ships.
   `LEDGER_DB` names (`KIT_LEDGER_DB` also works; `LEDGER_DB` wins).
 - **Records:** review gates with `todo.py append --kind review --verdict pass|fail [--tier ...]`, landings with
   `todo.py set-status --pr <url>`. `memory.py` goes through `todo.py`'s connection.
+- **Search:** `todo.py search <text>` finds every entry and question that holds all the words, newest first, without
+  SQL.
+- **Backups:** the first `todo.py plan` of a day writes a checked copy to `backups/` beside the ledger and keeps the
+  newest 7. Set `ledger_backup_copy` to a folder on another disk for a second copy; `todo.py backup <file>` makes one by
+  hand.
 - **Memory files are copies:** the files Claude Code loads from `~/.claude/projects/<project>/memory/` are written from
   the database.
   - `memory.py write` saves the row and rewrites that one file in the same step.

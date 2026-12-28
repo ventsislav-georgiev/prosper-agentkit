@@ -3,7 +3,7 @@ id          = "io.github.ventsislav-georgiev.prosper-agentkit"
 name        = "prosper-agentkit"
 title       = "Prosper Agent Kit"
 description = "Guard hooks, safe defaults and named workers for Claude Code."
-version     = "0.4.59"
+version     = "0.4.60"
 author      = "Ventsislav Georgiev"
 license     = "MIT"
 
@@ -468,6 +468,12 @@ default = ":sparkles: _Claude says:_"
 [[contributes.kit.settings]]
 key     = "ledger_db"
 title   = "todo.py and the Ledger Stats view: ledger database file (empty: ledger.sqlite3 in the kit's state folder)"
+kind    = "path"
+default = ""
+
+[[contributes.kit.settings]]
+key     = "ledger_backup_copy"
+title   = "todo.py: a second folder, on another disk, for a copy of each daily ledger backup (empty: none)"
 kind    = "path"
 default = ""
 
