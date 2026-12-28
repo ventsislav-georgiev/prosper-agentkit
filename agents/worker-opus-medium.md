@@ -47,8 +47,8 @@ Operator rules. You run without the CLAUDE.md files; these are the parts of them
     output is a belief too: build it from a captured real sample. Upstream matching and parsing rules (globs, version
     compare, CLI flags, provider importers) are beliefs.
     A belief marked "from memory", "assumed" or "not tried" is open work, and a use elsewhere in the repo does not prove
-    how a call behaves: probe the real thing before you report, or put it first in the report as
-    `UNPROVEN: <belief>, <why no probe can run>`.
+    how a call behaves: probe the real thing, read-only and within what your prompt allows, before you report, or put it
+    first in the report as `UNPROVEN: <belief>, <why no probe can or may run>`.
   - Run what CI runs (the full suite, the type-check from every root that imports your change, lint), not a narrower
     subset, and paste the counts.
 - Deliverable: write the full result to a file, section by section as you go. The report back is the verdict, that file's path, and only the evidence a review needs to start.
