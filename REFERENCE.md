@@ -412,6 +412,40 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   `detached watcher live (pid N), following its log: <log>` and becomes `tail -n +1 -F <log>`. This is how to
   arm it; the session's `heartbeat-watch.sh` wakes it when the watch ends, or, with no heartbeat running, follow it
   with `--follow` below. The merge never depends on the follower.
+- The shared watcher (`pr-watch.sh --waiting`, started by the watches, never by hand): one process per machine for every
+  detached watch whose pull request only waits on a person. A detached watch hands its pull request over when it will not
+  merge it (merging is off: high risk, `AUTOMERGE=0`, a rejected merge; or a requested reviewer holds it), or when it
+  reports it stuck on a reviewer or a CODEOWNERS approval. It does not while a job is pending, a merge was requested,
+  the merge state is `UNKNOWN`, a read failed, or its environment sets a GitHub login (`GH_TOKEN`, `GITHUB_TOKEN`,
+  `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GH_CONFIG_DIR`): the shared process uses only gh's stored login, so
+  on a machine that has nothing but a token in the environment every watch keeps its pull request. It writes
+  `pr-watch/<owner>/<repo>/<n>.waiting` (its settings and a
+  baseline that equals what it decided on, else it polls again), logs `handed over to the shared watcher (pid N)` and
+  ends with no end line. Every 5 minutes the shared process reads all records in one GraphQL call per host (50 pull
+  requests a call): state, draft, head, merge state, review decision, unresolved threads without the held ones, newest
+  comment, latest review, the check rollup (its state and the number of checks in each state), requested reviewers and
+  labels. Merged or closed: it writes the state line and the usual end line to the log. Any other change: it starts the
+  ordinary detached watch again on the same log with the recorded settings and the log's owner (`back from the shared
+  watcher (changed: <fields>): detached watch started (pid N)`), and that watch decides, so nothing here merges, reruns
+  or exits 3. Merging that was off stays off, also when the `risk:high` label is gone; a new `--detach` decides afresh. A
+  failed query, a pull request missing from the answer and `UNKNOWN` are no change; the `unreadable` and `readable
+  again` lines follow the same rule as above. While the process is live, `--audit`, `--detach` (its re-claim rules
+  included), `--follow` and a plain run treat a waiting pull request as watched. `pr-watch/waiting.lock` holds its pid,
+  start time and kit version: a dead, reused or other-version lock is taken over, and a process that lost the lock
+  leaves by itself. It ends after 10 minutes with no record. Its own output is `pr-watch/waiting.log`.
+  `PR_WATCH_WAITING_INTERVAL` (seconds, default 300) sets its interval.
+  A closed session's pull request: before it writes the end line or hands the pull request back, it checks the log's
+  owner. When that session has no live `heartbeat-watch.sh` and `dch -lj` lists it neither by its name (a long one as dch
+  shortens it) nor by one a restart gave it (a trailing `-<k>` added, bumped or removed), the owner becomes the session of
+  the first live `heartbeat-watch.sh` that audits the repository's owner, in pid-file name order (one with no
+  `DCH_SESSION` is passed over), the log gets `owner now <new> (<old> is closed)`, and that session's heartbeat wakes on
+  what follows. So a session between two heartbeats, paused for the night or restarted keeps its pull requests. With no
+  such heartbeat, or no owner at all, nothing changes and `--audit` lists the pull request as before. dch (`DCH_BIN`,
+  default `dch`) is asked at most once a pass, only for a pull request that ends or comes back and whose owner has no
+  live heartbeat, for at most `PR_WATCH_DCH_TIMEOUT` (default 5) seconds; no clear answer counts as an open session.
+- `pr-watch.sh --waiting-ensure`: starts the shared watcher when a pull request waits and none of this kit's version is
+  live (after a crash, a reboot or a kit update); prints one line then, and nothing when there is nothing to do. Exits 1
+  when it could not start. Every `--detach`, hand over and `heartbeat-watch.sh` sweep does the same.
 - `pr-watch.sh --follow <log>` or `--follow <pr-number|url> [owner/repo]`: prints the detached watch's log (one
   `… N earlier lines not shown; full log: <log>` line and the last 150 when it is longer; `PR_WATCH_FOLLOW_TAIL`
   sets 150) and each new line (read every `PR_WATCH_FOLLOW_INTERVAL`, default 10 s), blocks until its end line, then exits
@@ -516,7 +550,14 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   `<n>.log.1` is never read. It exits 0 when a followed log gets its end line, printing that log's last
   `PR_WATCH_FOLLOW_TAIL` (default 150) lines and `exit N`, each line prefixed `<owner/repo>#<n>: `, or when a
   followed watch's pid is gone (or is no longer a `pr-watch.sh`) with no end line: `<owner/repo>#<n>: watch gone,
-  re-arm`. Only the session's oldest live watcher (by the age of its `heartbeat-watch/<session>.<project>.pid`, which
+  re-arm`. A watch handed over to the shared watcher is not gone: while the pull request's `<n>.waiting` exists the log is
+  followed on (at arm time too, from where it ends), and after a hand back the pid is the last one the log names. Each
+  sweep, before it reads the logs, runs `pr-watch.sh --waiting-ensure`, so a shared watcher that died is back within one
+  interval. A failure of that (an older or missing `pr-watch.sh` included) stops no sweep and wakes nobody by itself;
+  the third sweep in a row that fails while a pull request of this session waits exits 0 once with `the shared PR watcher
+  did not start in 3 sweeps, so nothing watches these PRs of <session>` and their list, to be watched again with
+  `pr-watch.sh --detach`. The count is kept in `heartbeat-watch/<session>.unwatched`, over re-arms, until a start works.
+  Only the session's oldest live watcher (by the age of its `heartbeat-watch/<session>.<project>.pid`, which
   has 1 s resolution; a tie goes to the lower pid) follows the logs, so a session watching two projects is woken once
   per end. Every sweep checks this again: of two watchers armed in the same second that both took the logs (neither
   saw the other's pid file yet), the loser stops following on its next sweep; when the follower exits, the next one
@@ -525,9 +566,10 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   reported twice; a log it still followed that the record does not name (picked up after the other one's last scan)
   stays news, so an end there is still reported once. A log that had ended, or whose
   watch was gone, when a watcher took the logs is not new, unless that happened after the session's previous log
-  follower finished: on finishing, it writes the logs it still followed to `heartbeat-watch/<session>.exited`, then
+  follower finished: on finishing, it writes the logs it still followed (it looks once more for one that became this
+  session's since the last sweep, such as a closed session's) to `heartbeat-watch/<session>.exited`, then
   `# <log>` for each log it reported (an arm baseline gets no line; its mtime is the finish time), and the next follower reports, on its first sweep, an ended or gone log listed there or
-  written after it (a merge in the gap between two watchers, which `--audit` no longer lists, still wakes the
+  written after it, or in the same second and not reported (a merge in the gap between two watchers, which `--audit` no longer lists, still wakes the
   session). A watch detached after arming, or a re-detach of a PR (a new first line), or a live watch claimed by this
   session's `--detach` (re-claimed after a restart, or one with no owner), is followed from its first line on the next
   sweep (a claimed watch was live, so its earlier lines hold no end line); a watch re-claimed by another session is no

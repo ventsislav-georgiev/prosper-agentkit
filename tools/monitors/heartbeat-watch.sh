@@ -22,10 +22,17 @@
 # sweep reads the new lines of the pr-watch logs this session owns (<log>.owner names DCH_SESSION; a log with no owner
 # file, from before them, by its start line "starting by <DCH_SESSION>"), and exits 0 when one gets its end line (its
 # last PR_WATCH_FOLLOW_TAIL (150) lines and its exit code, each line prefixed "repo#n: ") or its watch pid is gone with
-# no end line ("repo#n: watch gone, re-arm"). A log that had ended, or whose watch was gone, at arm time is not new,
-# unless that happened after the session's previous log follower finished (the logs it still followed, "# <log>" for
-# the ends it reported, and its finish time, are kept in <state>/<session>.exited): that is reported on the first
-# sweep. A watch detached, or claimed by this session's `pr-watch.sh --detach` (after a restart renamed the session, or
+# no end line ("repo#n: watch gone, re-arm"). A PR handed over to the shared process of pr-watch.sh (its <n>.waiting
+# record exists) is still watched, so its log is followed on, at arm time too, until its end line or until the watch that
+# comes back (the last "detached watch started (pid N)" line) is gone. Each sweep first runs `pr-watch.sh
+# --waiting-ensure`, which starts that process when it died; a failure wakes nobody, but the third sweep in a row that
+# fails while a followed PR waits there says once that nothing watches it (the count is in <state>/<session>.unwatched,
+# removed by the first start that works, so a re-arm does not say it again).
+#
+# A log that had ended, or whose watch was gone, at arm time is not new, unless that happened after the session's
+# previous log follower finished (the logs it still followed, those that became the session's since its last sweep
+# included, "# <log>" for the ends it reported, and its finish time, are kept in <state>/<session>.exited): that is
+# reported on the first sweep. A watch detached, or claimed by this session's `pr-watch.sh --detach` (after a restart renamed the session, or
 # one with no owner), after arming is picked up on the next sweep; one re-claimed by another session is dropped; <log>.1
 # is never read. Only the session's oldest live watcher (by pid-file age, a tie in the same second to the lower pid)
 # follows the logs, so a session watching two projects is woken once per end. Each sweep checks it again: a watcher that
@@ -100,6 +107,9 @@ pidf="$state/$key.pid"
 # followed, one path per line. The next watcher to follow them reads it, so a watch that ended or went in the gap
 # between two watchers is news, not baseline. One per session, not per project: only one watcher follows the logs.
 exitf="$state/$session.exited"
+# How many sweeps in a row could not start the shared PR watcher while a PR of this session waits with it. Kept on disk:
+# a re-arm goes on counting, and one that was told is not told again.
+alonef="$state/$session.unwatched"
 scanned=
 
 # hb_alive <pid file> <project> [repo owner]: prints the file's pid when it is alive and runs heartbeat-watch.sh
@@ -204,6 +214,9 @@ finish() {
   shift
   [[ -n "$nap_pid" ]] && kill "$nap_pid" 2>/dev/null
   if [[ -n "$scanned" ]]; then
+    # A PR that became this session's since the last sweep (the shared process gives it a closed session's) is named too:
+    # its end may already be written, and the next watcher would take it for the baseline.
+    scan_logs
     # The logs it still followed, then "# <log>" for each end it reported (an arm baseline gets no line).
     for ((i = 0; i < ${#o_path[@]}; i++)); do
       if [[ -n "${o_on[i]}" ]]; then echo "${o_path[i]}"; elif [[ -n "${o_rep[i]}" ]]; then echo "# ${o_path[i]}"; fi
@@ -373,7 +386,28 @@ watch_alive() {
   kill -0 "$1" 2>/dev/null && [[ " $(ps -o args= -p "$1" 2>/dev/null) " == *pr-watch.sh* ]]
 }
 
-watch_pid() { sed -n '1,5s/.* detached watch started (pid \([0-9]*\))$/\1/p' "$1" 2>/dev/null | tail -n 1; }
+# Both read log text on stdin: the pid of the last watch it names (a hand back from the shared process names a new one),
+# and the code of its end line.
+watch_pid() { sed -n 's/.* detached watch started (pid \([0-9]*\))$/\1/p' | tail -n 1; }
+end_rc() { sed -n 's/.* detached watch ended, exit \([0-9]*\).*/\1/p' | tail -n 1; }
+
+# lost <log> <pid> <bytes read>: the watch <pid> is gone and nobody watches the PR any more. Asked in this order, as
+# pr-watch.sh's follow does: the pid, then the PR's record (it waits with the shared process: $late_held), then the log
+# past the bytes read, because that process writes its line first and removes the record after. An end line there
+# ($late_rc; also one the watch's EXIT trap wrote after our read) or a newer watch means it is not lost.
+lost() {
+  local late p
+  late_rc='' late_held=''
+  watch_alive "$2" && return 1
+  [[ -f "${1%.log}.waiting" ]] && late_held=1
+  late=$(tail -c +$(($3 + 1)) "$1" 2>/dev/null)
+  late_rc=$(end_rc <<<"$late")
+  # An end is an end, though its record is still there for a moment.
+  [[ -z "$late_rc" ]] || { late_held=''; return 1; }
+  [[ -z "$late_held" ]] || return 1
+  p=$(watch_pid <<<"$late")
+  [[ -z "$p" || "$p" == "$2" ]]
+}
 
 # owner_of <log> <first line>: sets w to the log's current owner: <log>.owner (pr-watch.sh --detach writes it at start
 # and rewrites it when another session re-claims the live watch), else the start line's "by <session>" (older logs).
@@ -388,11 +422,12 @@ owner_of() {
 
 # scan_logs [arm]: learn the owner of each new or changed log (the log or its owner file changed since the last scan).
 # At arm a log that already ended, or whose watch is gone, is the baseline and not followed. Later, a run that becomes
-# this session's (new, re-detached, or re-claimed from another session) is followed from its first byte: a re-claim
-# is only of a live watch, so its earlier lines hold no end line but one written in that same instant. A run
+# this session's (new, re-detached, or re-claimed from another session) is followed from its first byte: only a live
+# watch changes its owner, so its earlier lines hold no end line but one written in that same instant (the shared
+# process gives a closed session's PR to this one just before it writes the end). A run
 # re-claimed by another session is no longer followed.
 scan_logs() {
-  local arm=${1:-} f h w last
+  local arm=${1:-} f h w n last
   [[ -n "$owned_by" ]] || return 0
   touch "$mark.new" 2>/dev/null
   for f in "$prdir"/*/*/*.log; do
@@ -408,18 +443,23 @@ scan_logs() {
       [[ "$w" == "$owned_by" ]] || continue
       oi=${#o_path[@]}; o_path[oi]=$f
     fi
-    o_head[oi]=$h o_who[oi]=$w o_off[oi]=0 o_pid[oi]=$(watch_pid "$f") o_on[oi]= o_rep[oi]=
+    o_head[oi]=$h o_who[oi]=$w o_off[oi]=0 o_pid[oi]='' o_on[oi]='' o_rep[oi]=''
     [[ "$w" == "$owned_by" ]] || continue
     o_on[oi]=1
     if [[ -n "$arm" ]]; then
-      last=$(tail -n 1 "$f")
-      if [[ "$last" == *" detached watch ended, exit "* ]] || { [[ -n "${o_pid[oi]}" ]] && ! watch_alive "${o_pid[oi]}"; }; then
+      # Judged as it stands at this size; what lands after it is the first sweep's.
+      n=$(wc -c <"$f" | tr -d ' ')
+      last=$(head -c "$n" "$f" | tail -n 1)
+      o_pid[oi]=$(watch_pid <"$f")
+      if [[ "$last" == *" detached watch ended, exit "* ]] || { [[ -n "${o_pid[oi]}" ]] && lost "$f" "${o_pid[oi]}" "$n"; }; then
         # Ended or gone since the previous watcher finished (it still followed the log, or the log was written after):
         # news, reported from the first byte on the first sweep. Otherwise it is the baseline.
         # A log this watcher still followed before a re-take, and that the record does not name, is news too ($keep).
-        grep -qxF "$f" <<<"$keep" || { [[ -f "$exitf" ]] && { grep -qxF "$f" "$exitf" || [[ "$f" -nt "$exitf" ]]; }; } || o_on[oi]=
+        # File times are whole seconds: written in the same second as the record is after it, unless it was reported.
+        grep -qxF "$f" <<<"$keep" || { [[ -f "$exitf" ]] && { grep -qxF "$f" "$exitf" || [[ "$f" -nt "$exitf" ]] ||
+          { [[ ! "$exitf" -nt "$f" ]] && ! grep -qxF "# $f" "$exitf"; }; }; } || o_on[oi]=''
       else
-        o_off[oi]=$(wc -c <"$f" | tr -d ' ')
+        o_off[oi]=$n
       fi
     fi
   done
@@ -434,10 +474,11 @@ log_tail() {
   tail -n "$cap" "$1" | awk -v k="$2" '{print k ": " $0}'
 }
 
-# Sets $ended to the lines for each followed log that got its end line, or whose watch is gone without one.
+# Sets $ended to the lines for each followed log that got its end line, or whose watch is gone without one, and $held to
+# a line for each one that waits with the shared process.
 check_logs() {
-  local i f k chunk rc LC_ALL=C
-  ended=
+  local i f k p chunk rc LC_ALL=C
+  ended='' held=''
   for ((i = 0; i < ${#o_path[@]}; i++)); do
     [[ -n "${o_on[i]}" ]] || continue
     f=${o_path[i]}
@@ -447,17 +488,45 @@ check_logs() {
     # Only whole lines: a line still being written is read on the next sweep.
     [[ "$chunk" == *$'\n'* ]] && chunk=${chunk%$'\n'*}$'\n' || chunk=
     o_off[i]=$((o_off[i] + ${#chunk}))
-    [[ -n "${o_pid[i]}" ]] || o_pid[i]=$(watch_pid "$f")
-    rc=$(sed -n 's/.* detached watch ended, exit \([0-9]*\).*/\1/p' <<<"$chunk" | tail -n 1)
-    if [[ -z "$rc" && -n "${o_pid[i]}" ]] && ! watch_alive "${o_pid[i]}"; then
-      # The end line is written by the watch's EXIT trap; it may have landed after the read above.
-      rc=$(tail -c +$((o_off[i] + 1)) "$f" 2>/dev/null | sed -n 's/.* detached watch ended, exit \([0-9]*\).*/\1/p' | tail -n 1)
-      [[ -n "$rc" ]] || { ended="${ended:+$ended$'\n'}$k: watch gone, re-arm"; o_on[i]=; o_rep[i]=1; continue; }
+    p=$(watch_pid <<<"$chunk")
+    [[ -z "$p" ]] || o_pid[i]=$p
+    rc=$(end_rc <<<"$chunk")
+    if [[ -z "$rc" && -n "${o_pid[i]}" ]]; then
+      if lost "$f" "${o_pid[i]}" "${o_off[i]}"; then
+        ended="${ended:+$ended$'\n'}$k: watch gone, re-arm"
+        o_on[i]='' o_rep[i]=1
+        continue
+      fi
+      rc=$late_rc
+      [[ -z "$late_held" ]] || held="${held:+$held$'\n'}$k"
     fi
     [[ -n "$rc" ]] || continue
     ended="${ended:+$ended$'\n'}$(log_tail "$f" "$k")"$'\n'"$k: exit $rc"
-    o_on[i]= o_rep[i]=1
+    o_on[i]='' o_rep[i]=1
   done
+}
+
+# ensure_shared: the shared PR watcher is live whenever a PR waits with it. Sets ensure_failed; never a reason to stop: a
+# missing or older pr-watch.sh fails here too, and matters only when a PR waits (told_alone).
+ensure_shared() {
+  ensure_failed=''
+  "$prw" --waiting-ensure </dev/null >/dev/null 2>&1 || ensure_failed=1
+}
+
+# told_alone: true on the third sweep in a row that could not start the shared process while a followed PR waits with it:
+# nothing watches that PR, so the session hears it, once.
+told_alone() {
+  local n=0
+  if [[ -z "$ensure_failed" ]]; then
+    /bin/rm -f "$alonef"
+    return 1
+  fi
+  [[ -n "$held" ]] || return 1
+  { read -r n <"$alonef"; } 2>/dev/null
+  [[ "$n" =~ ^[0-9]{1,9}$ ]] || n=0
+  n=$((n + 1))
+  echo "$n" >"$alonef"
+  ((n == 3))
 }
 
 armed=$(date -u +%H:%MZ)
@@ -473,6 +542,7 @@ last_audit=$SECONDS
 # Only the session's first watcher follows its logs (scanned set); another one takes them over, as at arm, on the first
 # sweep after the first is gone.
 keep=
+ensure_shared
 first_watcher && { scan_logs 1; scanned=1; }
 
 # Sets $dow (1-7) and $sod (local seconds since midnight). HEARTBEAT_WATCH_CLOCK (tests) prints what date does here.
@@ -517,6 +587,7 @@ while :; do
   fi
   due=
   found=
+  ensure_shared
   sweep_plan && found=$(new_lines "$base_plan" "$plan")
   if ((SECONDS - last_audit >= audit_every)); then
     last_audit=$SECONDS
@@ -560,5 +631,6 @@ while :; do
     out=("heartbeat-watch: $project: $n line(s) with a flag new since $armed:" "$found")
   fi
   [[ -n "$ended" ]] && out+=("heartbeat-watch: detached PR watch(es) of $owned_by ended or gone since $armed:" "$ended")
+  told_alone && out+=("heartbeat-watch: the shared PR watcher did not start in 3 sweeps, so nothing watches these PRs of $owned_by, which wait on a person (its log: $prdir/waiting.log). Watch each one again: pr-watch.sh --detach <n> <owner/repo>" "$held")
   ((${#out[@]})) && finish 0 "${out[@]}" "heartbeat-watch: act on them, sweep, then re-arm"
 done
