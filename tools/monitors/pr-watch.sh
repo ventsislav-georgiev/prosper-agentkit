@@ -63,7 +63,8 @@
 # it by hand. A detached watch hands its PR over when it will not merge it (merging is off: high risk, AUTOMERGE=0, a
 # rejected merge; or a requested reviewer holds it) or when it reports the PR stuck on a REVIEWER or a CODEOWNERS
 # approval, and never with a job pending, mergeStateStatus UNKNOWN, a merge requested, an unreadable read or a GitHub
-# login of its own (GH_TOKEN, GITHUB_TOKEN, their ENTERPRISE forms, GH_CONFIG_DIR). It writes
+# login of its own (GH_TOKEN, GITHUB_TOKEN, their ENTERPRISE forms, GH_CONFIG_DIR, an XDG_CONFIG_HOME other than
+# $HOME/.config). It writes
 # <log dir>/<n>.waiting (its settings, AUTOMERGE as it is then, and a baseline of the PR that equals what it decided
 # on), logs "handed over to the shared watcher (pid N)" and ends without an "ended" line. Every 300 s the shared process
 # reads all records in one GraphQL call per host (50 PRs a call). Merged or closed: it writes the state line and the
@@ -440,6 +441,13 @@ waiting_holds() { local p=; { read -r p <"$(prw_dir)/waiting.lock"; } 2>/dev/nul
 
 waiting_any() { local f; for f in "$(prw_dir)"/*/*/*.waiting; do [[ -f "$f" ]] && return 0; done; return 1; }
 
+# xdg_login: XDG_CONFIG_HOME gives gh a login of its own: it is set, and is not gh's default folder, $HOME/.config.
+xdg_login() {
+  local d=${XDG_CONFIG_HOME:-}
+  while [[ "$d" == ?*/ ]]; do d=${d%/}; done
+  [[ -n "$d" && "$d" != "${HOME%/}/.config" ]]
+}
+
 # drop_waiting <log>: an ordinary watch of the PR supersedes its record.
 drop_waiting() { /bin/rm -f "${1%.log}.waiting"; }
 
@@ -636,6 +644,7 @@ waiting_release() { mx_lock || return 0; waiting_holds && /bin/rm -f "$(prw_dir)
 waiting_main() {
   local idle=0
   unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_CONFIG_DIR
+  ! xdg_login || unset XDG_CONFIG_HOME
   INTERVAL=${PR_WATCH_WAITING_INTERVAL:-300}
   STUCK_POLLS=6
   U_FILE=() U_N=()
@@ -1331,6 +1340,7 @@ hand_over() {
   [[ -n "${PR_WATCH_DETACHED:-}" && "$REPO" == */* ]] || return 0
   # A login from the environment is this watch's own: the shared process has only gh's stored one, and no token goes on disk.
   [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_ENTERPRISE_TOKEN:-}${GITHUB_ENTERPRISE_TOKEN:-}${GH_CONFIG_DIR:-}" ]] || return 0
+  ! xdg_login || return 0
   [[ -n "$threads_read" && "$_mss" != UNKNOWN && -z "${merge_asked:-}" ]] || return 0
   [[ $no_checks -eq 1 || "$pending_jobs" == 0 ]] || return 0
   logf=$(watch_log "$REPO" "$PR_NUM")
@@ -1398,7 +1408,13 @@ fi
 kill_duplicate_watchers
 if [[ "$REPO" == */* ]]; then
   [[ -n "${PR_WATCH_BACK:-}" ]] || drop_hold "$(watch_log "$REPO" "$PR_NUM")"
-  drop_waiting "$(watch_log "$REPO" "$PR_NUM")"
+  # Under the mutex, so the shared process that started this watch has finished with the record; a mutex that stays busy
+  # does not keep it. Only when there is one: a first plain run has no pr-watch folder to lock in.
+  if [[ -f "$(prw_dir)/$REPO/$PR_NUM.waiting" ]]; then
+    mx_lock
+    drop_waiting "$(watch_log "$REPO" "$PR_NUM")"
+    mx_unlock
+  fi
 fi
 
 prev=""

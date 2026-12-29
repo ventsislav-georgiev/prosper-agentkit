@@ -417,22 +417,24 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   merge it (merging is off: high risk, `AUTOMERGE=0`, a rejected merge; or a requested reviewer holds it), or when it
   reports it stuck on a reviewer or a CODEOWNERS approval. It does not while a job is pending, a merge was requested,
   the merge state is `UNKNOWN`, a read failed, or its environment sets a GitHub login (`GH_TOKEN`, `GITHUB_TOKEN`,
-  `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GH_CONFIG_DIR`): the shared process uses only gh's stored login, so
-  on a machine that has nothing but a token in the environment every watch keeps its pull request. It writes
-  `pr-watch/<owner>/<repo>/<n>.waiting` (its settings and a
-  baseline that equals what it decided on, else it polls again), logs `handed over to the shared watcher (pid N)` and
+  `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GH_CONFIG_DIR`, or an `XDG_CONFIG_HOME` other than gh's
+  default `$HOME/.config`): the shared process uses only gh's stored login, so on a machine that has nothing but a token
+  in the environment every watch keeps its pull request. It writes `pr-watch/<owner>/<repo>/<n>.waiting` (its settings
+  and a baseline that equals what it decided on, else it polls again), logs `handed over to the shared watcher (pid N)` and
   ends with no end line. Every 5 minutes the shared process reads all records in one GraphQL call per host (50 pull
   requests a call): state, draft, head, merge state, review decision, unresolved threads without the held ones, newest
   comment, latest review, the check rollup (its state and the number of checks in each state), requested reviewers and
   labels. Merged or closed: it writes the state line and the usual end line to the log. Any other change: it starts the
   ordinary detached watch again on the same log with the recorded settings and the log's owner (`back from the shared
   watcher (changed: <fields>): detached watch started (pid N)`), and that watch decides, so nothing here merges, reruns
-  or exits 3. Merging that was off stays off, also when the `risk:high` label is gone; a new `--detach` decides afresh. A
-  failed query, a pull request missing from the answer and `UNKNOWN` are no change; the `unreadable` and `readable
-  again` lines follow the same rule as above. While the process is live, `--audit`, `--detach` (its re-claim rules
-  included), `--follow` and a plain run treat a waiting pull request as watched. `pr-watch/waiting.lock` holds its pid,
-  start time and kit version: a dead, reused or other-version lock is taken over, and a process that lost the lock
-  leaves by itself. It ends after 10 minutes with no record. Its own output is `pr-watch/waiting.log`.
+  or exits 3. Merging that was off stays off, also when the `risk:high` label is gone: `--detach` on a
+  waiting pull request starts nothing and leaves that setting, so merging comes back only with a `--detach` after the
+  watch that came back has ended (exit 3, or stopped); until then a person merges. A failed query, a pull request
+  missing from the answer and `UNKNOWN` are no change; the `unreadable` and `readable again` lines follow the same rule as
+  above. While the process is live, `--audit`, `--detach` (its re-claim rules included), `--follow` and a plain run treat
+  a waiting pull request as watched. `pr-watch/waiting.lock` holds its pid, start time and kit version: a dead,
+  reused or other-version lock is taken over, and a process that lost the lock leaves by itself. It ends after 10 minutes
+  with no record. Its own output is `pr-watch/waiting.log`.
   `PR_WATCH_WAITING_INTERVAL` (seconds, default 300) sets its interval.
   A closed session's pull request: before it writes the end line or hands the pull request back, it checks the log's
   owner. When that session has no live `heartbeat-watch.sh` and `dch -lj` lists it neither by its name (a long one as dch
