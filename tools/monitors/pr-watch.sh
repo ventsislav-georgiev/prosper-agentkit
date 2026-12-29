@@ -62,9 +62,10 @@
 # --waiting is the one process, for the whole machine, that watches every PR which only waits on a person; nobody starts
 # it by hand. A detached watch hands its PR over when it will not merge it (merging is off: high risk, AUTOMERGE=0, a
 # rejected merge; or a requested reviewer holds it) or when it reports the PR stuck on a REVIEWER or a CODEOWNERS
-# approval, and never with a job pending, mergeStateStatus UNKNOWN, a merge requested, an unreadable read or a GitHub
-# login of its own (GH_TOKEN, GITHUB_TOKEN, their ENTERPRISE forms, GH_CONFIG_DIR, an XDG_CONFIG_HOME other than
-# $HOME/.config). It writes
+# approval, and never with a job pending, mergeStateStatus UNKNOWN (read again for up to 20 s), a merge requested, an
+# unreadable read or a GitHub login of its own (GH_TOKEN, GITHUB_TOKEN, their ENTERPRISE forms, GH_CONFIG_DIR, an
+# XDG_CONFIG_HOME other than $HOME/.config). A hand over put off is tried on every poll while the PR reads the same, and
+# the log says why once per reason ("not handed over to the shared watcher: ..."). It writes
 # <log dir>/<n>.waiting (its settings, AUTOMERGE as it is then, and a baseline of the PR that equals what it decided
 # on), logs "handed over to the shared watcher (pid N)" and ends without an "ended" line. Every 300 s the shared process
 # reads all records in one GraphQL call per host (50 PRs a call). Merged or closed: it writes the state line and the
@@ -89,14 +90,17 @@ set -uo pipefail
 SELF="$(cd "$(dirname "$0")" && pwd -P)/${0##*/}"
 
 # "owner/repo#n pid" for each running watcher, by its argv: <n> <owner/repo>, or a PR url; then for each PR waiting with
-# the shared process, while that is live.
+# the shared process, while that is live. A subshell of a watch has its argv too: one whose parent is a listed watch of the
+# same PR is skipped (one whose parent died is not: detach looks again).
 live_watchers() {
   local w f k
-  ps -Ao pid,args 2>/dev/null | awk '{for (i = 2; i <= NF; i++) if ($i ~ /pr-watch\.sh$/) {
-      a = $(i + 1); b = $(i + 2)
-      if (match(a, /[^\/]+\/[^\/]+\/pull\/[0-9]+$/)) { split(substr(a, RSTART), p, "/"); print p[1] "/" p[2] "#" p[4], $1 }
-      else if (a ~ /^[0-9]+$/ && b ~ /\//) print b "#" a, $1
-      break }}'
+  ps -Ao pid,ppid,args 2>/dev/null | awk '{for (i = 2; i <= NF; i++) if ($i ~ /pr-watch\.sh$/) {
+      a = $(i + 1); b = $(i + 2); k = ""
+      if (match(a, /[^\/]+\/[^\/]+\/pull\/[0-9]+$/)) { split(substr(a, RSTART), p, "/"); k = p[1] "/" p[2] "#" p[4] }
+      else if (a ~ /^[0-9]+$/ && b ~ /\//) k = b "#" a
+      if (k != "") { pid[++n] = $1; up[n] = $2; key[n] = k; is[k, $1] = 1 }
+      break }}
+    END { for (i = 1; i <= n; i++) if (!((key[i], up[i]) in is)) print key[i], pid[i] }'
   w=$(waiting_holder)
   [[ -n "$w" ]] || return 0
   for f in "$(prw_dir)"/*/*/*.waiting; do
@@ -651,7 +655,7 @@ waiting_main() {
   gh() { gh_timed "$@"; }
   waiting_claim "$(kit_version)" || { echo "pr-watch: no lock taken; the live shared watcher is pid $(waiting_holder)"; return 0; }
   trap waiting_release EXIT
-  trap 'exit 0' TERM INT QUIT HUP
+  trap 'nap_end; exit 0' TERM INT QUIT HUP
   trap '' URG PIPE
   cd / || return 1 # the folder it was started from may be a worktree that goes away
   echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) shared watcher started (pid $$)"
@@ -671,7 +675,7 @@ waiting_main() {
       fi
       mx_unlock
     fi
-    command sleep "$INTERVAL"
+    nap "$INTERVAL"
     idle=$((idle + INTERVAL))
   done
 }
@@ -683,6 +687,11 @@ spawn_watch() {
     /bin/bash "$SELF" "$1" "$2" ${3:+"$3"} </dev/null >>"$4" 2>&1 3>&- 9>&- &
   spawn_pid=$!
 }
+
+# nap <seconds>: the sleep between two polls. bash runs a trap only after a foreground child, but at once during wait, so
+# a signal ends the watch now and not at the next poll. nap_end, in those traps, ends the sleep with it.
+nap() { sleep "$1" & wait "$!"; }
+nap_end() { local p; for p in $(jobs -rp); do kill "$p" 2>/dev/null; done; }
 
 log() { echo "$(date -u +%H:%M:%SZ) PR $PR $*"; }
 # #2528 step 3: a state line asks the dch-bridge's shared PR poller for a pass now. The path is
@@ -702,7 +711,7 @@ report_comments() {
 started_pid() { sed -n 's/.* detached watch started (pid \([0-9]*\))$/\1/p' "$1" 2>/dev/null | tail -n 1; }
 
 detach() {
-  local pr="${1:-}" repo num key dir logf live by wpid o
+  local pr="${1:-}" repo num key dir logf live by wpid o look
   target "--detach <pr-number|url> [owner/repo] [local-repo-dir]" "$pr" "${2:-}" || return
   key="$repo#$num"
   logf=$(watch_log "$repo" "$num")
@@ -711,7 +720,18 @@ detach() {
   (umask 077 && mkdir -p "$dir") || return 1
   # One decision at a time with the shared process: it may be handing this PR back now.
   mx_lock || echo "pr-watch: the shared watcher's mutex is busy; going on without it"
-  live=$(live_watchers | awk -v k="$key" '$1 == k {print $2}')
+  # Listed is not yet watched: it may be a watch that wrote its last line and is about to be gone, or a subshell that
+  # outlives its killed watch for a moment. So only the log's own watch, not ending, counts at once (or the shared process,
+  # for a PR that waits with it); anything else counts when it is still there after two more looks, a second apart.
+  for look in 1 2 3; do
+    live=$(live_watchers | awk -v k="$key" '$1 == k {print $2}')
+    wpid=$(started_pid "$logf")
+    # A PR waiting with the shared process has that one as its watch; the log and its owner are the PR's own.
+    [[ -f "${logf%.log}.waiting" && -n "$(waiting_holder)" ]] && wpid=$(waiting_holder)
+    [[ -n "$live" && $look -lt 3 ]] || break
+    [[ $'\n'"$live"$'\n' == *$'\n'"$wpid"$'\n'* && ! "$(tail -n 1 "$logf")" =~ \ (watch\ ending\ on\ SIG|detached\ watch\ ended,\ exit\ ) ]] && break
+    perl -e 'select(undef, undef, undef, 1)'
+  done
   if [[ -n "$live" ]]; then
     echo "pr-watch: $key already has a live watcher (pid ${live%%$'\n'*}); none started"
     # A restarted session (a new DCH_SESSION) re-detaches its PRs: the live detached watch becomes its own, so its
@@ -721,9 +741,6 @@ detach() {
     # A watch with no owner (detached by kit 0.4.34 or older, or with no valid DCH_SESSION) is claimed by any session,
     # since no heartbeat follows it. A session that still follows it with --follow then has a second notifier: one end
     # wakes both, a duplicate wake and never a missed one.
-    wpid=$(started_pid "$logf")
-    # A PR waiting with the shared process has that one as its watch; the log and its owner are the PR's own.
-    [[ -f "${logf%.log}.waiting" && -n "$(waiting_holder)" ]] && wpid=$(waiting_holder)
     o=$(log_owner "$logf")
     if [[ "${DCH_SESSION:-}" =~ ^[0-9A-Za-z._-]{1,64}$ && -n "$wpid" ]] && grep -qxF "$wpid" <<<"$live" &&
       [[ "$o" != "$DCH_SESSION" ]]; then
@@ -937,7 +954,7 @@ STATUS_URL=${ACTIONS_STATUS_URL:-${KIT_ACTIONS_STATUS_URL:-}}
 trap '' URG PIPE
 for _sig in TERM INT QUIT HUP; do
   # shellcheck disable=SC2064 # $_sig must expand now, at trap-installation time
-  trap "ended_how='stopped by SIG$_sig, not merged'; log 'watch ending on SIG$_sig'; exit 0" "$_sig"
+  trap "nap_end; ended_how='stopped by SIG$_sig, not merged'; log 'watch ending on SIG$_sig'; exit 0" "$_sig"
 done
 unset _sig
 
@@ -1332,17 +1349,27 @@ ready_step() {
 # The checks as they decide: name, bucket and job link, in one order.
 checks_key() { jq -c '[.[] | [.name, .bucket, .link]] | sort' <<<"$1" 2>/dev/null || echo "$1"; }
 
+# put_off <why>: says why a hand over did not happen, once while the reason stays the same (it is tried on every poll).
+put_off() {
+  [[ "${hand_why:-}" == "$1" ]] || log "not handed over to the shared watcher: $1"
+  hand_why=$1
+}
+
 # hand_over [reviewers]: a detached watch that has nothing left to decide until a person acts gives its PR to the
 # shared process and ends (exit 0, no "ended" line: the PR is still watched). Any doubt returns, and this watch goes on.
 # <reviewers> is how many are still requested, on the ready path, where that number held the merge.
 hand_over() {
-  local rec one now logf dir=''
+  local rec one now logf look diff dir=''
   [[ -n "${PR_WATCH_DETACHED:-}" && "$REPO" == */* ]] || return 0
   # A login from the environment is this watch's own: the shared process has only gh's stored one, and no token goes on disk.
-  [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_ENTERPRISE_TOKEN:-}${GITHUB_ENTERPRISE_TOKEN:-}${GH_CONFIG_DIR:-}" ]] || return 0
-  ! xdg_login || return 0
-  [[ -n "$threads_read" && "$_mss" != UNKNOWN && -z "${merge_asked:-}" ]] || return 0
-  [[ $no_checks -eq 1 || "$pending_jobs" == 0 ]] || return 0
+  [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_ENTERPRISE_TOKEN:-}${GITHUB_ENTERPRISE_TOKEN:-}${GH_CONFIG_DIR:-}" ]] && ! xdg_login ||
+    { put_off "this watch has a GitHub login of its own"; return 0; }
+  [[ -z "${merge_asked:-}" ]] || { put_off "a merge was requested"; return 0; }
+  [[ -n "$threads_read" ]] || { put_off "the review threads could not be read"; return 0; }
+  [[ $no_checks -eq 1 || -n "$pending_jobs" ]] || { put_off "the checks could not be read"; return 0; }
+  [[ $no_checks -eq 1 || "$pending_jobs" == 0 ]] || { put_off "a check is still queued"; return 0; }
+  # $mss is what an UNKNOWN poll was decided on: the last known state. On the ready path UNKNOWN passed as CLEAN.
+  [[ -n "$mss" && ("${was_ready:-0}" -eq 0 || "$mss" == CLEAN) ]] || { put_off "the merge state is unknown"; return 0; }
   logf=$(watch_log "$REPO" "$PR_NUM")
   rec="${logf%.log}.waiting"
   [[ -n "$REPO_DIR" ]] && dir=$(cd "$REPO_DIR" 2>/dev/null && pwd -P || echo "$REPO_DIR")
@@ -1355,11 +1382,22 @@ hand_over() {
       ACTIONS_STATUS_URL: $su, KIT_ACTIONS_STATUS_URL: $su} + if $gh == "" then {} else {GH_HOST: $gh} end)}') || return 0
   # The baseline, by the shared process's own query, must be what this poll was decided on, and the checks must read the
   # same after it as before it: a change between the two would be in the baseline and never be noticed.
-  now=$(printf '%s\n%s\n' "[$one]" "$(waiting_fetch "[$one]")" | jq -cs "$WAITING_VIEW now(0) // empty" 2>/dev/null)
-  jq -e --arg st "$_st" --arg head "$sha" --arg mss "$_mss" --arg rest "${_rest:--}" --arg u "$unresolved" --arg n "$newest_comment" \
-    --arg rv "$latest_review" --arg rq "${1:-}" '.state == $st and .draft == false and .head == $head and .mss == $mss and .rest == $rest
-      and "\(.unresolved)" == $u and "\(.newest)" == $n and .review == $rv and ($rq == "" or "\(.reviewers | length)" == $rq)' <<<"$now" >/dev/null 2>&1 || return 0
-  [[ "$(checks_key "$(gh pr checks "$PR" "${R[@]}" --json name,bucket,description,link 2>&1 || true)")" == "$(checks_key "$checks")" ]] || return 0
+  # The first read after a push to the base branch says UNKNOWN and makes GitHub compute the merge state; a read some
+  # seconds later has it. So UNKNOWN is read again, for 20 s at most, and is never recorded.
+  for look in 1 2 3 4 5; do
+    now=$(printf '%s\n%s\n' "[$one]" "$(waiting_fetch "[$one]")" | jq -cs "$WAITING_VIEW now(0) // empty" 2>/dev/null)
+    [[ "$now" == *'"mss":"UNKNOWN"'* ]] || break
+    [[ $look -lt 5 ]] || { put_off "the merge state is unknown"; return 0; }
+    nap 5
+  done
+  [[ -n "$now" ]] || { put_off "the pull request could not be read"; return 0; }
+  diff=$(jq -r --arg st "$_st" --arg head "$sha" --arg mss "$mss" --arg rest "${_rest:--}" --arg u "$unresolved" --arg n "$newest_comment" \
+    --arg rv "$latest_review" --arg rq "${1:-}" '[(select(.state != $st) | "state"), (select(.draft != false) | "draft"), (select(.head != $head) | "head"),
+      (select(.mss != $mss) | "mss"), (select(.rest != $rest) | "rest"), (select("\(.unresolved)" != $u) | "unresolved"), (select("\(.newest)" != $n) | "newest"),
+      (select(.review != $rv) | "review"), (select($rq != "" and "\(.reviewers | length)" != $rq) | "reviewers")] | join(", ") | if . == "" then "none" else . end' <<<"$now" 2>/dev/null)
+  [[ "$diff" == none ]] || { put_off "changed since this poll: ${diff:-unreadable}"; return 0; }
+  [[ "$(checks_key "$(gh pr checks "$PR" "${R[@]}" --json name,bucket,description,link 2>&1 || true)")" == "$(checks_key "$checks")" ]] ||
+    { put_off "the checks changed since this poll"; return 0; }
   # From here until this process is gone the shared one leaves the record alone (from: this pid).
   handing=1
   if mx_lock; then
@@ -1373,8 +1411,8 @@ hand_over() {
   fi
   drop_waiting "$logf"
   handing=''
-  [[ -n "${hand_failed:-}" ]] || log "the shared watcher could not be started; this watch goes on"
-  hand_failed=1
+  [[ "${hand_why:-}" == start ]] || log "the shared watcher could not be started; this watch goes on"
+  hand_why=start
 }
 
 # tests/monitors.test.sh sources this file to call its functions in isolation; without a stop here the source would
@@ -1440,6 +1478,7 @@ polled=0
 recovered=""
 owe_threads=""
 ended_how=""
+hand_retry=""
 
 while true; do
   s=$(gh pr view "$PR" "${R[@]}" --json state,mergeStateStatus,reviewDecision,headRefOid,isDraft \
@@ -1449,7 +1488,7 @@ while true; do
     query_fails=$((query_fails + 1))
     [[ $((query_fails % STUCK_POLLS)) -eq 0 ]] &&
       log "unreadable for $((query_fails * INTERVAL / 60))m — check auth, network, or VPN"
-    command sleep "$INTERVAL"
+    nap "$INTERVAL"
     continue
   fi
   # The unreadable line is said every STUCK_POLLS failed reads; once said, the first good read says so too. Without it
@@ -1547,6 +1586,8 @@ while true; do
   else
     stuck=$((stuck + 1))
   fi
+  # A hand over put off after a stuck report is tried on every poll, until the PR reads differently.
+  [[ "$hand_retry" == "$sig $sha" ]] || hand_retry=""
 
   # MERGED or CLOSED ends the watch before anything else can: the new-comments exit below once ran first, so a PR
   # merged while the AI reviewer posted its last round logged "MERGED ... unresolved=3" and then ended with exit 3
@@ -1624,7 +1665,7 @@ while true; do
     ready_step
     # Nothing left to do here until a person acts: merging is off, or a requested reviewer holds it.
     if [[ "$AUTOMERGE" != 1 ]]; then hand_over; elif [[ "$draft_reviewers" != "false 0" ]]; then hand_over "${draft_reviewers##* }"; fi
-    command sleep "$INTERVAL"
+    nap "$INTERVAL"
     continue
   fi
   # A push or a new review round takes it out of ready, so the next green is announced again.
@@ -1659,8 +1700,10 @@ while true; do
     # Nothing this watcher can do moves a PR that is waiting on its author, and the caller only ever learns a watch
     # ended — a background command notifies on exit, never on a new line of output.
     [[ "$author_owes" == "1" ]] && owe "$owed"
-    [[ -n "$waits" ]] && hand_over
+    [[ -n "$waits" ]] && { hand_retry="$sig $sha"; hand_over; }
+  elif [[ -n "$hand_retry" ]]; then
+    hand_over
   fi
 
-  command sleep "$INTERVAL"
+  nap "$INTERVAL"
 done

@@ -104,6 +104,9 @@ reprioritised, and every one stays planned and pending until it is done.
   another is a drop of the first. Parking is the agent's call, with the un-park condition in the note.
 - A phase that ships on its own is its own entry: `todo.py create … --after <parent>`. A phase named only inside a
   spec or another entry's text is not planned.
+- A plan with many functions is split into single functions and imported before its first dispatch (`todo.py parts
+  import`), each with a home: BUILT, an entry, or OUT in the operator's words. `[PART LOST]` in `plan` names one
+  without; give it a home before new work.
 - Work order is the operator's priority: taking a later entry ahead of an earlier unblocked one is
   said to the operator, with the reason. A priority change is made with `todo.py move`, with the
   operator's words in `--note`, never only as a note.
@@ -112,7 +115,8 @@ reprioritised, and every one stays planned and pending until it is done.
 
 - The main session supervises only: dispatch, review, unblocking, ledger upkeep, talking to the user. Workers
   implement, spawned via the Agent tool with the ledger id, the project name, `KIT_BIN=` and the bin folder's full
-  path, and the full entry text from `todo.py get <project> <id>` in the prompt; restate every binding constraint.
+  path, and the full entry text from `todo.py get <project> <id>` in the prompt; restate every binding constraint;
+  quote the plan rows it covers word for word and say which of their parts go to which other entry.
 - Message another session only with work, a verdict or a question it must answer; never an
   acknowledgement, thanks or agreement alone. Batch updates for the same session into one message.
 - Workers run without this file and without any project `CLAUDE.md`; their general rules are in their agent files
@@ -129,9 +133,9 @@ reprioritised, and every one stays planned and pending until it is done.
 - Review gate: a worker report creates a review task under the same id, the supervisor's next action, holding every
   new launch until the review round lands in the ledger. The review is a critic's pass: read the diff end to end, run
   the tests, check every report claim against evidence on disk (the report is a lead, never proof), and check against
-  the entry's done-condition plus what it should have delivered even unstated (tests, guards, scope quietly
-  narrowed). A medium- or high-risk PR (by its label, or a `prod-change-rules` trigger) missing that piece's checklist
-  is a fail. Judge a dead worker by its output file, not its stall message.
+  the entry's done-condition, the plan rows it covers (not only the brief), plus what it should have delivered even
+  unstated (tests, guards, scope quietly narrowed). A medium- or high-risk PR (by its label, or a `prod-change-rules`
+  trigger) missing that piece's checklist is a fail. Judge a dead worker by its output file, not its stall message.
   - Record every gate verdict as `todo.py append <project> <id> '<findings>' --kind review --verdict pass|fail --expect-version <v>`:
     one review event per gate (QA or a second reviewer concurring is a round, not a second verdict); give
     `--tier <model>/<effort>` when the review covers another worker than the last dispatch and `--tier main` for

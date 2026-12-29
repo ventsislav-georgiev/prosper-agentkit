@@ -230,8 +230,9 @@ finish() {
 trap 'finish 1 "heartbeat-watch: $project watcher stopped by a signal; re-arm it"' TERM INT HUP
 
 # "key<TAB>line" per actionable flag of a plan: an entry line's flags sit before its first " | ", so a title or park
-# line in brackets is not one, and the sweep footer ("-- sweep: [UNBLOCKED] ...") matches neither pattern. An OPEN
-# entry that waits on nothing is work to pick up, so it is keyed too (new, re-opened or un-parked).
+# line in brackets is not one, and the sweep footer ("-- sweep: [UNBLOCKED] ...") matches no pattern. An OPEN
+# entry that waits on nothing is work to pick up, so it is keyed too (new, re-opened or un-parked). A plan with lost
+# parts is keyed by its name, so a changed count alone is no news.
 plan_keys() {
   awk '/^#[^ ]+ / {
       head = $0; i = index(head, " | "); if (i) head = substr(head, 1, i - 1)
@@ -241,6 +242,7 @@ plan_keys() {
         for (k = 1; k <= n; k++) print "entry " $1 " " f[k] "\t" $0
       }
       next }
+    /^\[PART LOST\] [^ ]+: / { print "parts " substr($3, 1, length($3) - 1) "\t" $0 }
     /^\[SCHEDULE (STALE|CHANGED)\] / { print "schedule " $3 " " substr($2, 1, length($2) - 1) "\t" $0 }'
 }
 

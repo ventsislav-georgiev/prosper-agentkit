@@ -99,6 +99,20 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   edited since add|missing` instead (a row made before the hash column counts as edited); remove and re-add it once
   the operator has read the file. A session re-arms only its own schedules (created_by is its name) and ones the
   operator asked for; workers never run `schedule add` or `remove`.
+  `todo.py parts import <project> <plan> <file.tsv> [--rows A-B]` keeps a plan split into single functions, so one that
+  a brief leaves out is noticed. The file is tab-separated with the header `part`, `function`, `state`, `entry`,
+  `evidence` and optionally `source` (the plan row's own words); `-` is an empty cell, `#12` and `12` are the same entry,
+  and a part has one entry. A part id is `<row>.<n>`, or any id without white space. The states are `BUILT` (needs
+  evidence), `ENTRY` (needs an entry), `OUT` (its evidence is the operator's words) or empty. One bad line refuses the
+  whole file and is named. A second import adds and updates, never removes, names the stored parts missing from the
+  file, and leaves a part's home alone where the file's state is empty. `--rows` names each plan row in the range that
+  has no part (`3.1` and `3a` are parts of row 3); every range given is remembered. `parts set <project> <plan> <part> --state BUILT|ENTRY|OUT [--entry <id>]
+  [--evidence <text>] [--operator '<words>']` gives one part its home (`ENTRY` only on an open entry), and `parts list
+  <project> [<plan>] [--lost] [--entry <id>]` prints them as JSON, `lost` saying why a part has no home: no state, an
+  entry that is DONE, DROPPED or missing, or a plan row with no part. `plan` prints one `[PART LOST] <plan>: N of M
+  parts have no home: ...` line per plan with losses (`heartbeat-watch.sh` wakes on the first, keyed by the plan).
+  `set-status --status DONE` refuses while the entry holds `ENTRY` parts and names them; `--parts-left '<why>'` closes
+  it anyway, is recorded in the status line and the event, and leaves the parts lost, as a DROPPED entry's are.
   `todo.py stats (<project> | --all) [--since 7d|YYYY-MM-DD] [--by project|tier|actor] [--json] [--hud] [--spend <file>]`
   reports velocity over a window, read-only (exit 4 "no ledger at <path>" when the file is missing; nothing is
   created): closes, lead time (create to final DONE) and cycle time (first IN PROGRESS to final DONE), reopens,
@@ -393,7 +407,8 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   <session>`, names the session that detached it (`DCH_SESSION`, when it matches `[0-9A-Za-z._-]{1,64}`; without one
   the line ends at `starting`), so that session's `heartbeat-watch.sh` follows it. The current owner is kept in
   `<n>.log.owner` (written whole, then moved into place; a re-detach moves it with the log to `<n>.log.1.owner`). A PR
-  that already has a live watcher gets none; its log path is printed. When that watcher is the log's detached watch and
+  that already has a live watcher gets none; its log path is printed. A watcher that is ending, or is not the log's own
+  watch, counts only when it is still there 2 seconds later. When that watcher is the log's detached watch and
   `DCH_SESSION` (valid) is not its owner, it is re-claimed only when the owner can no longer be woken by it: the owner
   has no live `heartbeat-watch.sh` (no `heartbeat-watch/<owner>.<project>.pid` whose pid is alive and runs
   `heartbeat-watch.sh <project>`), and the new name is the owner renamed by a restart (dch adds or bumps a trailing
@@ -407,7 +422,8 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   distinct sessions such as `perf-2` and `perf-3`; the live-heartbeat check guards that case. An ownerless watch that a
   session still follows with `--follow` gets a second notifier once claimed: its end wakes both (a duplicate wake, not
   a missed one). The same owner, or no valid `DCH_SESSION`, changes nothing. The log's last line says how the watch ended
-  (`exit 0 (MERGED)`, `(CLOSED)`, or `(stopped by SIGTERM, not merged)`). A plain
+  (`exit 0 (MERGED)`, `(CLOSED)`, or `(stopped by SIGTERM, not merged)`). A `kill` ends a watch that sleeps between two
+  polls at once, and one that is reading GitHub when that read returns. A plain
   `pr-watch.sh <n> <owner/repo>` run while that detached watch is live neither stops it nor watches: it logs
   `detached watcher live (pid N), following its log: <log>` and becomes `tail -n +1 -F <log>`. This is how to
   arm it; the session's `heartbeat-watch.sh` wakes it when the watch ends, or, with no heartbeat running, follow it
@@ -416,10 +432,13 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
   detached watch whose pull request only waits on a person. A detached watch hands its pull request over when it will not
   merge it (merging is off: high risk, `AUTOMERGE=0`, a rejected merge; or a requested reviewer holds it), or when it
   reports it stuck on a reviewer or a CODEOWNERS approval. It does not while a job is pending, a merge was requested,
-  the merge state is `UNKNOWN`, a read failed, or its environment sets a GitHub login (`GH_TOKEN`, `GITHUB_TOKEN`,
+  the merge state stays `UNKNOWN` (it is read again for up to 20 s, since GitHub computes it on the first read after a
+  push to the base branch) or is not the one it decided on, a read failed, or its environment sets a GitHub login (`GH_TOKEN`, `GITHUB_TOKEN`,
   `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GH_CONFIG_DIR`, or an `XDG_CONFIG_HOME` other than gh's
   default `$HOME/.config`): the shared process uses only gh's stored login, so on a machine that has nothing but a token
-  in the environment every watch keeps its pull request. It writes `pr-watch/<owner>/<repo>/<n>.waiting` (its settings
+  in the environment every watch keeps its pull request. A hand over that is put off is tried again on every poll while
+  the pull request reads the same, with no second `STUCK` line before its time, and the log says why, once while the
+  reason stays the same: `not handed over to the shared watcher: <reason>`. It writes `pr-watch/<owner>/<repo>/<n>.waiting` (its settings
   and a baseline that equals what it decided on, else it polls again), logs `handed over to the shared watcher (pid N)` and
   ends with no end line. Every 5 minutes the shared process reads all records in one GraphQL call per host (50 pull
   requests a call): state, draft, head, merge state, review decision, unresolved threads without the held ones, newest

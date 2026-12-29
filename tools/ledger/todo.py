@@ -13,6 +13,10 @@ runner), else ${XDG_DATA_HOME:-~/.local/share}/prosper-agentkit/ledger.sqlite3.
 
 Reorder: todo.py move <project> <id> (--before <id> | --after <id> | --top | --bottom)
 --note '<why>' --expect-version <v> [--actor <name>]
+
+Plan parts: todo.py parts import <project> <plan> <file.tsv> [--rows A-B] keeps a plan split into single functions,
+each with a home: BUILT (evidence), ENTRY (an open entry) or OUT (the operator's words). `plan` prints [PART LOST]
+for a plan with a part that has none, and set-status DONE refuses while the entry still holds parts.
 """
 
 import argparse
@@ -145,6 +149,26 @@ CREATE TABLE IF NOT EXISTS schedules (  -- recurring session jobs, re-armed from
   created_at TEXT NOT NULL,
   last_run_at TEXT,            -- stamped by `schedule ran`, which the job's prompt calls first
   PRIMARY KEY (project, name)
+);
+CREATE TABLE IF NOT EXISTS parts (  -- a plan's single functions, each with a home (see plan_parts)
+  project TEXT NOT NULL,
+  plan TEXT NOT NULL,
+  part TEXT NOT NULL,          -- <row>.<n>, or any id without white space
+  function TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT '',   -- the plan row's own words
+  state TEXT NOT NULL DEFAULT '' CHECK(state IN ('','BUILT','ENTRY','OUT')),
+  entry TEXT NOT NULL DEFAULT '',
+  evidence TEXT NOT NULL DEFAULT '', -- for OUT, the operator's words
+  updated_at TEXT NOT NULL,
+  updated_by TEXT NOT NULL,
+  PRIMARY KEY (project, plan, part)
+);
+CREATE TABLE IF NOT EXISTS part_ranges (  -- the plan rows each `parts import --rows` covered
+  project TEXT NOT NULL,
+  plan TEXT NOT NULL,
+  first_row INTEGER NOT NULL,
+  last_row INTEGER NOT NULL,
+  PRIMARY KEY (project, plan, first_row, last_row)
 );
 CREATE INDEX IF NOT EXISTS entries_status ON entries(project, status);
 CREATE INDEX IF NOT EXISTS events_entry ON events(project, entry_id, id);
@@ -448,6 +472,9 @@ def cmd_plan(args):
         print(line)
     for line in schedule_lines(db, name):
         print(line)
+    lost = part_lines(db, name)
+    for line in lost:
+        print(line)
     print(f"-- removed in the last {args.removed_days} days (DROPPED), each needs the operator's word in its line:")
     for r in db.execute("SELECT * FROM entries WHERE project=? AND status='DROPPED' ORDER BY ord", (name,)):
         if days(r["updated_at"]) <= args.removed_days:
@@ -460,7 +487,9 @@ def cmd_plan(args):
           "schedule list <project>`; a prompt-file: 'Read <path> and follow it') only a schedule added by this "
           "session's own name or one the operator asked for; take any other to the operator first (todo.py ask), "
           "never straight to CronCreate, and show a [SCHEDULE CHANGED] one (its prompt file was edited or is gone "
-          "since the add) to the operator before re-arming it.")
+          "since the add) to the operator before re-arming it."
+          + (" [PART LOST]: give each part a home with `todo.py parts set` (BUILT, an open ENTRY, or OUT in the "
+             "operator's words), and import a part for a plan row that has none, before new work." if lost else ""))
     if not args.no_stamp:
         sys.stdout.flush()  # a second backup folder on a hung network disk must not hold back the plan's text
         daily_backup(db)
@@ -560,6 +589,21 @@ def cmd_set_status(args):
         # Nothing leaves the list on an agent's own decision: a drop carries the operator's words.
         raise SystemExit('error: DROPPED needs --operator "<the operator\'s own words>"; '
                          "without them keep the entry OPEN and ask with `todo.py ask`")
+    parts_left = " ".join((args.parts_left or "").split())
+    if parts_left and args.status != "DONE":
+        usage_error("--parts-left only goes with --status DONE")
+
+    def no_parts_held(db):
+        held = db.execute("SELECT * FROM parts WHERE project=? AND entry=? AND state='ENTRY'", (name, args.id)).fetchall()
+        if held and args.status == "DONE" and not parts_left:
+            names = "".join(f"\n  {p['plan']} {p['part']} {p['function']}"
+                            for p in sorted(held, key=lambda p: (p["plan"], part_key(p["part"]))))
+            raise SystemExit(
+                f"error: #{args.id} still holds {len(held)} plan part(s):{names}\n"
+                f"Give each a home first: `todo.py parts set {args.project} <plan> <part>` with --state BUILT --evidence "
+                "'<where>', --state OUT --operator '<the operator's own words>', or --state ENTRY --entry <another open "
+                "entry>. Or close with --parts-left '<why>': the parts then stay [PART LOST] in `plan`.")
+
     for u in args.pr:
         if not PR_ARG.match(u):
             usage_error(f"--pr must match {PR_ARG.pattern}: {u}")
@@ -569,11 +613,13 @@ def cmd_set_status(args):
     tag = " (fork)" if args.fork else ""
     tier = f" ({args.worker.replace('/', ', ')} effort)" if args.worker else ""
     said = f' Operator: "{args.operator.strip()}"' if args.operator else ""
-    line = f"**Status:** {args.status}{tag} {date.today()} — {args.note}{said}{tier}{extra}\n"
+    left = f' Parts left: "{parts_left}"' if parts_left else ""
+    line = f"**Status:** {args.status}{tag} {date.today()} — {args.note}{said}{left}{tier}{extra}\n"
     body = cur["body"].rstrip("\n") + "\n" + line
     emit(row_out(rewrite(db, name, args.id, args.expect_version, who, "status", body,
                          {"status": args.status, "lane": "fork" if args.fork else "main", "note": args.note,
-                          **({"prs": prs} if prs else {}), **({"worker": args.worker} if args.worker else {})})))
+                          **({"prs": prs} if prs else {}), **({"worker": args.worker} if args.worker else {}),
+                          **({"parts_left": parts_left} if parts_left else {})}, also=no_parts_held)))
 
 
 def usage_error(msg):
@@ -1032,6 +1078,190 @@ def cmd_schedule_ran(args):
     if db.execute("UPDATE schedules SET last_run_at=? WHERE project=? AND name=?", (stamp, name, args.name)).rowcount != 1:
         raise SystemExit(f"error: {name} has no schedule {args.name!r}")
     emit({"project": name, "name": args.name, "last_run_at": stamp})
+
+
+# --- parts: a plan split into single functions, so one that a brief leaves out is noticed.
+
+PART_COLS = ("part", "function", "state", "entry", "evidence", "source")
+
+
+def part_key(part):
+    """Sorts 3.2 before 3.10."""
+    return [(0, int(x), "") if x.isdecimal() else (1, 0, x) for x in re.findall(r"\d+|\D+", part)]
+
+
+def part_problem(state, entry, evidence):
+    """Why a part cannot be written like this, or None. An empty state is an import's: it reads as lost."""
+    if state not in ("", "BUILT", "ENTRY", "OUT"):
+        return f"state {state!r} is not BUILT, ENTRY or OUT"
+    if state == "BUILT" and not evidence:
+        return "BUILT needs evidence"
+    if state == "ENTRY" and not entry:
+        return "ENTRY needs an entry"
+    if state == "OUT" and not evidence:
+        return "OUT needs the operator's own words"
+    return None
+
+
+def plan_parts(db, project, plan=None):
+    """The project's stored parts (of one plan), and a row for each plan row of an imported range that has no part.
+    `lost` is why a part has no home, None when it has one: every reader takes it from here."""
+    status = {r["entry_id"]: r["status"] for r in db.execute("SELECT entry_id, status FROM entries WHERE project=?", (project,))}
+    out, rows = [], {}
+    for r in db.execute("SELECT * FROM parts WHERE project=? AND (? IS NULL OR plan=?)", (project, plan, plan)):
+        lost, at = None, status.get(r["entry"])
+        if not r["state"]:
+            lost = "no state"
+        elif r["state"] == "ENTRY" and at in (None, "DONE", "DROPPED"):
+            lost = f"#{r['entry']} is {at}" if at else f"no entry #{r['entry']}"
+        out.append({**dict(r), "lost": lost})
+        row = re.match(r"\d+", r["part"])  # 3.1 and 3a are parts of row 3; F0.1a names no numeric row
+        if row:
+            rows.setdefault(r["plan"], set()).add(int(row.group(0)))
+    for r in db.execute("SELECT * FROM part_ranges WHERE project=? AND (? IS NULL OR plan=?)", (project, plan, plan)):
+        have = rows.setdefault(r["plan"], set())
+        for n in range(r["first_row"], r["last_row"] + 1):
+            if n not in have:
+                have.add(n)
+                out.append({**dict.fromkeys(PART_COLS, ""), "project": project, "plan": r["plan"], "part": str(n),
+                            "updated_at": None, "updated_by": None, "lost": "plan row with no part"})
+    return sorted(out, key=lambda p: (p["plan"], part_key(p["part"])))
+
+
+def part_lines(db, project):
+    plans = {}
+    for p in plan_parts(db, project):
+        plans.setdefault(p["plan"], []).append(p)
+    lines = []
+    for plan, ps in plans.items():
+        lost = [f"{p['part']} {p['function'] or '(no part)'}"[:60] for p in ps if p["lost"]]
+        if lost:
+            lines.append(f"[PART LOST] {plan}: {len(lost)} of {len(ps)} parts have no home: {', '.join(lost[:3])}"
+                         f"{', ...' if len(lost) > 3 else ''} (todo.py parts list {plain(project)} {plan} --lost)")
+    return lines
+
+
+def read_parts(path):
+    """A parts table's lines as dicts; ValueError names the first bad line. `-` in a cell is empty."""
+    lines = Path(path).read_bytes().decode("utf-8-sig").split("\n")
+    head = [c.strip() for c in lines[0].split("\t")]
+    if len(set(head)) != len(head) or set(head) | {"source"} != set(PART_COLS):
+        raise ValueError("line 1: the header must be the tab-separated columns part, function, state, entry, evidence "
+                         "and optionally source")
+    out = {}
+    for n, line in enumerate(lines[1:], 2):
+        if not line.strip():
+            continue
+        cells = [" ".join(c.split()) for c in line.split("\t")]
+        if len(cells) > len(head):
+            raise ValueError(f"line {n}: {len(cells)} cells for {len(head)} columns")
+        r = {**dict.fromkeys(PART_COLS, ""), **dict(zip(head, ("" if c == "-" else c for c in cells)))}
+        r["entry"] = r["entry"].lstrip("#")
+        why = part_problem(r["state"], r["entry"], r["evidence"])
+        if not r["part"] or " " in r["part"]:
+            why = "a part needs an id without white space"
+        elif r["part"] in out:
+            why = f"part {r['part']} is in the file twice"
+        elif not r["function"]:
+            why = "a part needs its function"
+        if why:
+            raise ValueError(f"line {n}: {why}")
+        out[r["part"]] = r
+    if not out:
+        raise ValueError("no part in the file")
+    return out
+
+
+def part_event(db, project, plan, who, action, payload):
+    db.execute("INSERT INTO events(project,entry_id,version,occurred_at,actor,action,payload) VALUES(?,?,?,?,?,?,?)",
+               (project, f"parts:{plan}", 1, now(), who, action, json.dumps(payload, ensure_ascii=False)))
+
+
+def cmd_parts_import(args):
+    who = actor(args)
+    if not re.fullmatch(r"[0-9A-Za-z._-]{1,64}", args.plan):
+        raise SystemExit("error: a plan name is 1-64 of [0-9A-Za-z._-]")
+    rows = re.fullmatch(r"([0-9]{1,4})-([0-9]{1,4})", "0-0" if args.rows is None else args.rows)
+    if not rows or int(rows.group(1)) > int(rows.group(2)):
+        usage_error(f"--rows takes A-B, the plan's first and last row: {args.rows}")
+    try:
+        new = read_parts(args.file)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"error: nothing imported from {args.file}: {e}")
+    db = connect()
+    name = resolve(db, args.project)
+    added, updated = [], []
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        old = {r["part"]: r for r in db.execute("SELECT * FROM parts WHERE project=? AND plan=?", (name, args.plan))}
+        for part, r in new.items():
+            was = old.get(part)
+            if was:
+                if not r["state"] and was["state"]:  # an empty state says nothing: the home found since the split stays
+                    r.update({k: was[k] for k in ("state", "entry", "evidence")})
+                r["source"] = r["source"] or was["source"]
+                if all(r[k] == was[k] for k in PART_COLS):
+                    continue
+            (updated if was else added).append(part)
+            db.execute("""INSERT OR REPLACE INTO parts(project,plan,part,function,state,entry,evidence,source,updated_at,updated_by)
+                          VALUES(?,?,?,?,?,?,?,?,?,?)""", (name, args.plan, *(r[k] for k in PART_COLS), now(), who))
+        if args.rows:
+            db.execute("INSERT OR IGNORE INTO part_ranges(project,plan,first_row,last_row) VALUES(?,?,?,?)",
+                       (name, args.plan, int(rows.group(1)), int(rows.group(2))))
+        part_event(db, name, args.plan, who, "parts:import",
+                   {"rows": args.rows, "parts": [new[p] for p in added + updated]})
+        stored = plan_parts(db, name, args.plan)
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+    emit({"project": name, "plan": args.plan, "added": len(added), "updated": len(updated),
+          "missing_from_file": [p["part"] for p in stored if p["part"] in old and p["part"] not in new],
+          "rows_without_a_part": [p["part"] for p in stored if not p["function"]],
+          "lost": sum(1 for p in stored if p["lost"])})
+
+
+def cmd_parts_set(args):
+    who = actor(args)
+    if (args.evidence and args.state == "OUT") or (args.operator and args.state != "OUT"):
+        usage_error("OUT takes --operator, BUILT and ENTRY take --evidence")
+    evidence = ((args.operator if args.state == "OUT" else args.evidence) or "").strip()
+    entry = (args.entry or "").strip().lstrip("#")
+    why = part_problem(args.state, entry, evidence)
+    if why:
+        raise SystemExit(f"error: {why} (--evidence, --entry or --operator)")
+    db = connect()
+    name = resolve(db, args.project)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if entry:
+            at = get_entry(db, name, entry)["status"]
+            if args.state == "ENTRY" and at in ("DONE", "DROPPED"):
+                raise SystemExit(f"error: #{entry} is {at}; a part's home is an open entry")
+        # Without --entry the part keeps its entry: it says who built it.
+        if db.execute("""UPDATE parts SET state=?, entry=COALESCE(NULLIF(?,''),entry), evidence=?, updated_at=?, updated_by=?
+                         WHERE project=? AND plan=? AND part=?""",
+                      (args.state, entry, evidence, now(), who, name, args.plan, args.part)).rowcount != 1:
+            raise SystemExit(f"error: {name} has no part {args.part!r} in plan {args.plan!r}; add it with `parts import`")
+        row = next(p for p in plan_parts(db, name, args.plan) if p["part"] == args.part)
+        part_event(db, name, args.plan, who, "parts:set", {k: row[k] for k in PART_COLS})
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+    emit(row)
+
+
+def cmd_parts_list(args):
+    db = connect()
+    name = resolve(db, args.project)
+    parts = plan_parts(db, name, args.plan)
+    if args.plan and not parts:
+        raise SystemExit(f"error: {name} has no plan {args.plan!r}")
+    entry = (args.entry or "").lstrip("#")
+    emit([p for p in parts if (p["lost"] or not args.lost) and (not entry or p["entry"] == entry)])
 
 
 # --- stats: read-only velocity metrics over the event log (schema 1; see `stats --help`).
@@ -1721,6 +1951,7 @@ def parser():
     q.add_argument("--worker", help="model/effort of the worker writing this, e.g. opus/medium")
     q.add_argument("--pr", action="append", default=[], help="PR URL this status lands (repeatable; URLs in --note are read too)")
     q.add_argument("--operator", help="the operator's own words; required for DROPPED")
+    q.add_argument("--parts-left", help="why DONE closes an entry that still holds plan parts; they stay [PART LOST] in `plan`")
     q.add_argument("--expect-version", required=True, type=int)
     q.add_argument("--actor")
     q.set_defaults(func=cmd_set_status)
@@ -1829,6 +2060,33 @@ def parser():
     s.add_argument("name")
     s.add_argument("--actor")
     s.set_defaults(func=cmd_schedule_ran)
+
+    q = sub.add_parser("parts", help="a plan's single functions, each with a home: BUILT, an open entry, or OUT")
+    ssub = q.add_subparsers(dest="parts_command", required=True)
+    s = ssub.add_parser("import", help="add and update a plan's parts from a table; it removes none, and a bad line refuses the file")
+    s.add_argument("project")
+    s.add_argument("plan")
+    s.add_argument("file", help="tab-separated with a header: part (<row>.<n>), function, state (may be empty), entry, "
+                   "evidence (for OUT the operator's words), optionally source (the plan row's own words)")
+    s.add_argument("--rows", help="A-B, the plan's rows this split covers; a row with no part is named, now and in `plan`")
+    s.add_argument("--actor")
+    s.set_defaults(func=cmd_parts_import)
+    s = ssub.add_parser("set", help="give a part its home")
+    s.add_argument("project")
+    s.add_argument("plan")
+    s.add_argument("part")
+    s.add_argument("--state", required=True, choices=("BUILT", "ENTRY", "OUT"))
+    s.add_argument("--entry", help="entry id; required for ENTRY, where it must be open")
+    s.add_argument("--evidence", help="where it is built; required for BUILT")
+    s.add_argument("--operator", help="the operator's own words; required for OUT")
+    s.add_argument("--actor")
+    s.set_defaults(func=cmd_parts_set)
+    s = ssub.add_parser("list", help="the parts as JSON; `lost` says why one has no home")
+    s.add_argument("project")
+    s.add_argument("plan", nargs="?")
+    s.add_argument("--lost", action="store_true", help="only the parts and plan rows without a home")
+    s.add_argument("--entry", help="only the parts of this entry")
+    s.set_defaults(func=cmd_parts_list)
 
     sub.add_parser("projects").set_defaults(func=cmd_projects)
 
