@@ -40,7 +40,12 @@ OVERRIDE="EXPLICIT_OPERATOR_ALLOW_DESTRUCTIVE_PROD_OPERATIONS[]\\'\"]*[[:space:]
 # A pty tool counts only in command position: ( { ! open a subshell or group only right after a
 # separator, and a wrapper is a whole word. Otherwise prose such as "(expect about 0)" in a quoted
 # argument reads as a pty.
-PTY='(^|[;&|`]|\$\(|(^|[^A-Za-z0-9_])(nohup|exec|sudo|xargs|time))[[:space:]({!]*(script|expect|unbuffer|tmux|screen|zellij|osascript|socat)([[:space:]]|$)|(^|[^A-Za-z0-9_])(pty\.|import[[:space:]]+pty|openpty|forkpty|node-pty|pexpect)'
+PTYPROG='(script|expect|unbuffer|tmux|screen|zellij|osascript|socat)'
+PTY='(^|[;&|`]|\$\(|(^|[^A-Za-z0-9_])(nohup|exec|sudo|xargs|time))[[:space:]({!]*'$PTYPROG'([[:space:]]|$)|(^|[^A-Za-z0-9_])(pty\.|import[[:space:]]+pty|openpty|forkpty|node-pty|pexpect)'
+# For the whole text in bash, where ^ is only its very start: a later line start counts too, unless
+# = follows, as in a script's "script = ..." (grep and pty_drives read line by line).
+PTYL="$PTY|"$'\n'"[[:space:]({!]*$PTYPROG([[:space:]]+[^=[:space:]]|[[:space:]]*\$)"
+HEREDOC='(^|[^<])<<[^<]'   # not <<<
 # bash 3.2's ${x//…} and ${x#*…} take quadratic time and worse on a multibyte locale, enough to run
 # a big command past the hook's timeout, and a timed-out hook lets the call through. So every
 # whole-command pass here is one sed, tr or grep.
@@ -157,8 +162,10 @@ pty_drives() {
 # there, so "rg 'screen seam|screen grow'" holds no pty. Only a string the shell cannot expand: one
 # in single quotes, or in double quotes without $ or a backtick. $'...' and an unclosed quote stay
 # as they are, and so does everything after a ) until the next separator.
+# A newline there becomes \v: still a blank, no line start. A \v of the input becomes a space first.
 read -r -d '' TEXTARGS <<'PL'
 my $s = do { local $/; <STDIN> };
+$s =~ tr/\x0b/ /;
 my @c = split //, $s;
 my $n = @c;
 my ($out, $w, $have) = ('', '', 0);   # w: the segment's command word; have: it is complete
@@ -176,7 +183,7 @@ for (my $i = 0; $i < $n; $i++) {
     elsif ($j < $n && !$ansi && $w =~ m{(^|/)(rg|grep|egrep|fgrep|echo|printf|todo\.py|memory\.py)$}
            && ($ch eq "'" || $body !~ /[\$`]/)) {
       $body =~ s/\$\(/  /g;
-      $body =~ tr/;&|`/    /;
+      $body =~ tr/;&|`\n/    \x0b/;
     }
     $out .= $ch . $body . ($j < $n ? $ch : '');
     $i = $j;
@@ -200,23 +207,25 @@ PL
 # one segment's output to a shell is read as written: there a printed string can be run.
 pty_stop() {
   local p ps
-  [[ $c =~ $PTY && $c =~ $TOOLM ]] || return 1
+  [[ $c =~ $PTYL && $c =~ $TOOLM ]] || return 1
   [[ -n $feeds ]] && { pty_drives; return; }
   p=$(perl -e "$TEXTARGS" <<<"$c" 2>/dev/null)
   [[ -n $p ]] || { pty_drives; return; }
-  [[ $p =~ $PTY ]] || return 1
-  ps=$(LC_ALL=C tr ';&|' '\n\n\n' <<<"$p")
+  [[ $p =~ $PTYL ]] || return 1
+  ps=$(LC_ALL=C tr ';&|\v' '\n\n\n\n' <<<"$p")
   pty_drives "$ps"
 }
 
 # Setting the override or driving a pty is a STOP. A route around the shims gets pointed back at
 # them: prodguard still decides what runs.
 t= why= stop= stale=
+prose=
 [[ $c =~ $TOOL ]] && t=${BASH_REMATCH[2]}
 if [[ $c =~ $OVERRIDE ]]; then
   stop="it sets the production override, which only a human may do"
 elif pty_stop; then
   stop="it runs a cloud CLI on a pseudo-terminal, where the override's confirmation could be typed for it"
+  [[ $c =~ $HEREDOC ]] && prose=" The one exception is prose: text in a heredoc is read as commands here, so if this command only writes prose to a file that nothing runs, write that file with the Write tool and run the other commands on their own. A command that does use a pseudo-terminal is still for the user alone."
 elif by_path; then
   case $hit in
     *kubectl*|*kubernetes-cli*) t=kubectl ;; *tofu*) t=tofu ;; *terraform*) t=terraform ;; *aws*) t=aws ;; *) t=gcloud ;;
@@ -247,7 +256,7 @@ elif [[ -n $why ]]; then
   fi
   reason="prodguard: this command $why. Use the guarded CLI instead: $use, and leave PATH as it is. Reads pass through it unchanged; production writes are refused, and only a human can run those."
 elif [[ -n $stop ]]; then
-  reason="prodguard: STOP. This command is denied: $stop. Production writes go through prodguard, and only a human in their own terminal can override it. Do not rephrase, split or retry this command. Tell the user what you were trying to run and let them run it."
+  reason="prodguard: STOP. This command is denied: $stop. Production writes go through prodguard, and only a human in their own terminal can override it. Do not rephrase, split or retry this command. Tell the user what you were trying to run and let them run it.$prose"
 else
   exit 0
 fi

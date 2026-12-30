@@ -120,7 +120,7 @@ hb_alive() {
   local pid
   pid=$(cat "$1" 2>/dev/null) && [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
-  ps -p "$pid" -o args= 2>/dev/null | awk -v p="$2" -v o="${3:-}" -v f="${1##*/}" '{for (i = 1; i < NF; i++)
+  ps -p "$pid" -o args= 2>/dev/null | LC_ALL=C awk -v p="$2" -v o="${3:-}" -v f="${1##*/}" '{for (i = 1; i < NF; i++)
     if ($i ~ /heartbeat-watch\.sh$/ && (p != "" ? $(i + 1) == p : substr(f, length(f) - length($(i + 1)) - 4) == "." $(i + 1) ".pid") &&
       (o == "" || i + 2 > NF || tolower($(i + 2)) == tolower(o))) x = 1} END {exit !x}' || return 1
   echo "$pid"

@@ -26,13 +26,13 @@ PROTECT='/tmp/dch-[0-9]+/|/tmp/cc-socks/|(^|/)(claude|dch)( |$)|/\.claude/shell-
 # heredoc in a tool shell) must not turn into several lines: its continuation lines are argv text, never pids. ps
 # prints a newline as \012; both forms, and CR, collapse to a space, so one pid is one line and one decision.
 pids=() list='' prot=''
-for pid in $(/usr/bin/pgrep -U "$(/usr/bin/id -u)" -f -- "$pat" || true); do
+for pid in $(LC_ALL=C /usr/bin/pgrep -U "$(/usr/bin/id -u)" -f -- "$pat" || true); do
   [[ $pid =~ ^[0-9]+$ ]] || continue
   cmd=$(/bin/ps -o command= -p "$pid" 2>/dev/null) || continue # gone since pgrep
   cmd=${cmd//$'\n'/ } cmd=${cmd//$'\r'/ } cmd=${cmd//\\012/ } cmd=${cmd//\\015/ }
   [[ -n $cmd ]] || continue
   pids+=("$pid") list+="$pid $cmd"$'\n'
-  if /usr/bin/grep -Eq -- "$PROTECT" <<<"$cmd"; then prot+="$pid $cmd"$'\n'; fi
+  if LC_ALL=C /usr/bin/grep -Eq -- "$PROTECT" <<<"$cmd"; then prot+="$pid $cmd"$'\n'; fi
 done
 [[ ${#pids[@]} -gt 0 ]] || { echo "safekill: no process matches '$pat'" >&2; exit 1; }
 printf %s "$list"

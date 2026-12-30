@@ -91,10 +91,11 @@ SELF="$(cd "$(dirname "$0")" && pwd -P)/${0##*/}"
 
 # "owner/repo#n pid" for each running watcher, by its argv: <n> <owner/repo>, or a PR url; then for each PR waiting with
 # the shared process, while that is live. A subshell of a watch has its argv too: one whose parent is a listed watch of the
-# same PR is skipped (one whose parent died is not: detach looks again).
+# same PR is skipped (one whose parent died is not: detach looks again). What reads other processes' arguments here
+# (awk, pgrep) runs in the C locale: in a UTF-8 one macOS's stop at bytes that are not UTF-8.
 live_watchers() {
   local w f k
-  ps -Ao pid,ppid,args 2>/dev/null | awk '{for (i = 2; i <= NF; i++) if ($i ~ /pr-watch\.sh$/) {
+  ps -Ao pid,ppid,args 2>/dev/null | LC_ALL=C awk '{for (i = 2; i <= NF; i++) if ($i ~ /pr-watch\.sh$/) {
       a = $(i + 1); b = $(i + 2); k = ""
       if (match(a, /[^\/]+\/[^\/]+\/pull\/[0-9]+$/)) { split(substr(a, RSTART), p, "/"); k = p[1] "/" p[2] "#" p[4] }
       else if (a ~ /^[0-9]+$/ && b ~ /\//) k = b "#" a
@@ -330,7 +331,7 @@ owner_heard() {
     pid=$(cat "$f" 2>/dev/null) || continue # also a glob that matched nothing
     [[ "$pid" =~ ^[0-9]+$ ]] || continue
     kill -0 "$pid" 2>/dev/null || continue
-    ps -p "$pid" -o args= 2>/dev/null | awk -v p="$prj" '{for (i = 1; i < NF; i++)
+    ps -p "$pid" -o args= 2>/dev/null | LC_ALL=C awk -v p="$prj" '{for (i = 1; i < NF; i++)
       if ($i ~ /heartbeat-watch\.sh$/ && $(i + 1) == p) f = 1} END {exit !f}' && return 0
   done
   return 1
@@ -343,7 +344,7 @@ first_heard() {
   local f pid s
   while IFS= read -r f; do
     pid=$(cat "$f" 2>/dev/null) && [[ "$pid" =~ ^[0-9]+$ ]] || continue
-    s=$(ps -p "$pid" -o args= 2>/dev/null | awk -v f="${f##*/}" -v o="$1" '{for (i = 1; i < NF; i++) {
+    s=$(ps -p "$pid" -o args= 2>/dev/null | LC_ALL=C awk -v f="${f##*/}" -v o="$1" '{for (i = 1; i < NF; i++) {
       x = "." $(i + 1) ".pid"; n = length(f) - length(x)
       if ($i ~ /heartbeat-watch\.sh$/ && n > 0 && substr(f, n + 1) == x && (i + 2 > NF || tolower($(i + 2)) == tolower(o))) {
         print substr(f, 1, n); exit } } }')
@@ -690,6 +691,7 @@ spawn_watch() {
 
 # nap <seconds>: the sleep between two polls. bash runs a trap only after a foreground child, but at once during wait, so
 # a signal ends the watch now and not at the next poll. nap_end, in those traps, ends the sleep with it.
+# nap_end stops every running job of its own shell, so waiting_ensure and waiting_back start other watches from a subshell.
 nap() { sleep "$1" & wait "$!"; }
 nap_end() { local p; for p in $(jobs -rp); do kill "$p" 2>/dev/null; done; }
 
@@ -962,10 +964,10 @@ unset _sig
 # same infra failure push two empty commits.
 kill_duplicate_watchers() {
   local pid args other other_pr other_repo
-  for pid in $(pgrep -f 'pr-watch\.sh' 2>/dev/null); do
+  for pid in $(LC_ALL=C pgrep -f 'pr-watch\.sh' 2>/dev/null); do
     [[ "$pid" == "$$" || "$pid" == "$PPID" ]] && continue
     args=$(ps -o args= -p "$pid" 2>/dev/null) || continue
-    other=$(awk '{for(i=1;i<=NF;i++) if($i ~ /pr-watch\.sh$/){print $(i+1), $(i+2); exit}}' <<<"$args")
+    other=$(LC_ALL=C awk '{for(i=1;i<=NF;i++) if($i ~ /pr-watch\.sh$/){print $(i+1), $(i+2); exit}}' <<<"$args")
     other_pr="${other%% *}"
     other_repo="${other#* }"
     [[ "${other_pr##*/}" == "$PR_NUM" ]] || continue
@@ -1437,7 +1439,7 @@ elif [[ "$REPO" == */* ]]; then
   # A PR waiting with the shared process is watched too: its log goes on when that one hands it back.
   [[ -f "${_log%.log}.waiting" ]] && _wait=$(waiting_holder) || _wait=''
   if [[ -n "$_wait" ]] || { [[ -n "$_pid" ]] && kill -0 "$_pid" 2>/dev/null &&
-    [[ " $(ps -o args= -p "$_pid" 2>/dev/null) " =~ pr-watch\.sh\ $PR_NUM\  ]]; }; then
+    [[ " $(ps -o args= -p "$_pid" 2>/dev/null) " == *"pr-watch.sh $PR_NUM "* ]]; }; then
     log "detached watcher live (pid ${_wait:-$_pid}), following its log: $_log"
     exec tail -n +1 -F "$_log"
   fi

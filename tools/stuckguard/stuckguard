@@ -173,8 +173,8 @@ def table():
 
 
 def group(pgid):
-    """[(pid, cpu seconds, comm)] of the processes in process group pgid."""
-    return [(r[0], r[3], r[5]) for r in table() if r[2] == pgid]
+    """[(pid, cpu seconds, comm)] of the live processes (zombies left out) in process group pgid."""
+    return [(r[0], r[3], r[5]) for r in table() if r[2] == pgid and not r[4].startswith("Z")]
 
 
 def tree(root):
@@ -246,7 +246,7 @@ def snapshot(pgid, path, command, procs=None, head=None):
                                                   head or "command: %s\npgid: %d" % (command, pgid)))
         if pids:
             f.write(subprocess.run(["/bin/ps", "-o", "pid,ppid,pgid,stat,etime,cputime,command", "-p",
-                                    ",".join(map(str, pids))], capture_output=True, text=True).stdout)
+                                    ",".join(map(str, pids))], capture_output=True, text=True, errors="replace").stdout)
         jstack, sample = shutil.which("jstack"), shutil.which("sample")
         jobs = []
         if skipped:
@@ -287,21 +287,31 @@ def snapshot(pgid, path, command, procs=None, head=None):
 
 
 def kill_group(pgid, grace, reap=None):
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    end = time.monotonic() + grace
-    while time.monotonic() < end:
-        if reap:
-            reap()
-        if not group(pgid):
-            return
-        time.sleep(0.2)
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    """TERM, then KILL after the grace. Returns the pids still alive after that (another user's cannot be signalled)."""
+    left = []
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            return []
+        except PermissionError:  # none can be signalled: another user's, or (macOS) all dead and not collected yet
+            return [p[0] for p in group(pgid)]
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            if reap:
+                reap()
+            left = [p[0] for p in group(pgid)]
+            if not left:
+                return []
+            time.sleep(0.2)
+    return left
+
+
+def outcome(pgid, left):
+    """What kill_group did, for the DEADLINE line."""
+    if left:
+        return "could not kill all of process group %d, still alive: %s" % (pgid, " ".join(map(str, left)))
+    return "killed process group %d" % pgid
 
 
 def alive_same(pgid, leader_start):
@@ -353,8 +363,8 @@ def enforce(argv):
                 lf.write(ended.encode())
                 return 0
         snapshot(pgid, snap, command)
-        kill_group(pgid, grace)
-        lf.write(("\nstuckguard: DEADLINE: the enforcer killed process group %d; snapshot %s\n" % (pgid, snap)).encode())
+        done = outcome(pgid, kill_group(pgid, grace))
+        lf.write(("\nstuckguard: DEADLINE: the enforcer %s; snapshot %s\n" % (done, snap)).encode())
     return 0
 
 
@@ -385,7 +395,8 @@ def protected(pid, comm):
     if name == "claude" or dch_name(name):
         return True
     if name == "node":
-        args = subprocess.run(["/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+        args = subprocess.run(["/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                              errors="replace").stdout
         script = node_script(args.split()[1:]) or ""
         base = os.path.basename(script).lower()
         return base == "claude" or dch_name(base) or bool(re.search(r"/claude-code/cli\.m?js$", script))
@@ -512,7 +523,8 @@ def watch(shell, shell_start, deadline, quiet, top, wdir, poll, grace, scan, sca
 def arm(deadline, quiet, wdir, poll, grace, scan, scan_limit):
     """--arm: refuse unless the parent is bash, zsh or sh; else fork a detached watcher on it and exit 0 at once."""
     shell = os.getppid()
-    comm = subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(shell)], capture_output=True, text=True).stdout.strip()
+    comm = subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(shell)], capture_output=True, text=True,
+                          errors="replace").stdout.strip()
     name = os.path.basename(comm).lstrip("-")
     shell_start = lstart(shell)
     if name not in SHELLS or not shell_start:
@@ -638,7 +650,7 @@ def wrap(argv, command, deadline, quiet, poll, grace, scan, scan_limit, wdir, to
             return
         try:
             os.killpg(started[0], signal.SIGTERM)
-        except ProcessLookupError:
+        except OSError:  # gone, or none can be signalled (see kill_group): nothing is claimed, only the exit code
             pass
         try:
             os.unlink(stamp)
@@ -713,12 +725,12 @@ def wrap(argv, command, deadline, quiet, poll, grace, scan, scan_limit, wdir, to
         next_poll = now + poll
         if now >= deadline_at:
             pids = snapshot(pgid, snap, command)
-            kill_group(pgid, grace, reap=proc.poll)
+            done = outcome(pgid, kill_group(pgid, grace, reap=proc.poll))
             drain(1.0)
             lf.flush()
             tail = tail_lines(log, TAIL)
-            say("\nstuckguard: DEADLINE: still running after %ds; killed process group %d (pids %s).\n"
-                "stuckguard: last %d lines of the log:\n" % (deadline, pgid, " ".join(map(str, pids)) or "-", TAIL))
+            say("\nstuckguard: DEADLINE: still running after %ds; %s (pids %s).\n"
+                "stuckguard: last %d lines of the log:\n" % (deadline, done, " ".join(map(str, pids)) or "-", TAIL))
             say("".join(l.decode(errors="replace") + "\n" for l in tail))
             say("stuckguard: snapshot %s\nstuckguard: log %s\n" % (snap, log))
             return 124

@@ -105,14 +105,17 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   and a part has one entry. A part id is `<row>.<n>`, or any id without white space. The states are `BUILT` (needs
   evidence), `ENTRY` (needs an entry), `OUT` (its evidence is the operator's words) or empty. One bad line refuses the
   whole file and is named. A second import adds and updates, never removes, names the stored parts missing from the
-  file, and leaves a part's home alone where the file's state is empty. `--rows` names each plan row in the range that
-  has no part (`3.1` and `3a` are parts of row 3); every range given is remembered. `parts set <project> <plan> <part> --state BUILT|ENTRY|OUT [--entry <id>]
+  file, and leaves a part's home alone where the file's state is empty. An import that moves a part out of `BUILT` or
+  `OUT` into another state names it in `home_changed`. `--rows` names each plan row in the range that has no part (`3.1`
+  and `3a` are parts of row 3); every range given is remembered. `parts unrange <project> <plan> <A-B>` takes back one
+  such range and removes no part. `parts set <project> <plan> <part> --state BUILT|ENTRY|OUT [--entry <id>]
   [--evidence <text>] [--operator '<words>']` gives one part its home (`ENTRY` only on an open entry), and `parts list
   <project> [<plan>] [--lost] [--entry <id>]` prints them as JSON, `lost` saying why a part has no home: no state, an
   entry that is DONE, DROPPED or missing, or a plan row with no part. `plan` prints one `[PART LOST] <plan>: N of M
   parts have no home: ...` line per plan with losses (`heartbeat-watch.sh` wakes on the first, keyed by the plan).
   `set-status --status DONE` refuses while the entry holds `ENTRY` parts and names them; `--parts-left '<why>'` closes
   it anyway, is recorded in the status line and the event, and leaves the parts lost, as a DROPPED entry's are.
+  A status changes only through `set-status`: `append`, or a `--note` whose text would give another status, is refused.
   `todo.py stats (<project> | --all) [--since 7d|YYYY-MM-DD] [--by project|tier|actor] [--json] [--hud] [--spend <file>]`
   reports velocity over a window, read-only (exit 4 "no ledger at <path>" when the file is missing; nothing is
   created): closes, lead time (create to final DONE) and cycle time (first IN PROGRESS to final DONE), reopens,

@@ -16,7 +16,10 @@ Reorder: todo.py move <project> <id> (--before <id> | --after <id> | --top | --b
 
 Plan parts: todo.py parts import <project> <plan> <file.tsv> [--rows A-B] keeps a plan split into single functions,
 each with a home: BUILT (evidence), ENTRY (an open entry) or OUT (the operator's words). `plan` prints [PART LOST]
-for a plan with a part that has none, and set-status DONE refuses while the entry still holds parts.
+for a plan with a part that has none, and set-status DONE refuses while the entry still holds parts. An import names in
+home_changed the parts it moved out of BUILT or OUT; parts unrange <project> <plan> <A-B> takes back a --rows range.
+
+A status changes only through set-status: append, and a set-status note, that would give another one are refused.
 """
 
 import argparse
@@ -549,6 +552,14 @@ def cmd_create(args):
     emit(row_out(row, body=True))
 
 
+def refuse_status_change(entry_id, have, body):
+    """A status only changes through set-status: `body` must derive the status `have`."""
+    got = derive(body)["status"]
+    if got != have:
+        raise SystemExit(f"error: this text would change the status of #{entry_id} from {have} to {got}; "
+                         "use todo.py set-status")
+
+
 def rewrite(db, project, entry_id, expect_version, who, action, new_body, payload, also=None):
     """Every write is the same write: replace the body, re-derive every field from it."""
     stamp = now()
@@ -594,6 +605,7 @@ def cmd_set_status(args):
         usage_error("--parts-left only goes with --status DONE")
 
     def no_parts_held(db):
+        refuse_status_change(args.id, args.status, body)  # a later status line in the note would win
         held = db.execute("SELECT * FROM parts WHERE project=? AND entry=? AND state='ENTRY'", (name, args.id)).fetchall()
         if held and args.status == "DONE" and not parts_left:
             names = "".join(f"\n  {p['plan']} {p['part']} {p['function']}"
@@ -670,8 +682,11 @@ def cmd_append(args):
     elif args.kind == "dispatch":
         text = f"**Dispatch note, {date.today()}** — {text}"
     body = cur["body"].rstrip("\n") + "\n\n" + text + "\n"
+    def same_status(db):
+        refuse_status_change(args.id, get_entry(db, name, args.id)["status"], body)
+
     emit(row_out(rewrite(db, name, args.id, args.expect_version, who, "append:" + args.kind, body,
-                         {"kind": args.kind, "text": args.text, **extra})))
+                         {"kind": args.kind, "text": args.text, **extra}, also=same_status)))
 
 
 def cmd_set_parallel(args):
@@ -1190,7 +1205,7 @@ def cmd_parts_import(args):
         raise SystemExit(f"error: nothing imported from {args.file}: {e}")
     db = connect()
     name = resolve(db, args.project)
-    added, updated = [], []
+    added, updated, moved = [], [], []
     db.execute("BEGIN IMMEDIATE")
     try:
         old = {r["part"]: r for r in db.execute("SELECT * FROM parts WHERE project=? AND plan=?", (name, args.plan))}
@@ -1202,6 +1217,8 @@ def cmd_parts_import(args):
                 r["source"] = r["source"] or was["source"]
                 if all(r[k] == was[k] for k in PART_COLS):
                     continue
+                if was["state"] in ("BUILT", "OUT") and r["state"] != was["state"]:
+                    moved.append({"part": part, "from": was["state"], "to": r["state"]})
             (updated if was else added).append(part)
             db.execute("""INSERT OR REPLACE INTO parts(project,plan,part,function,state,entry,evidence,source,updated_at,updated_by)
                           VALUES(?,?,?,?,?,?,?,?,?,?)""", (name, args.plan, *(r[k] for k in PART_COLS), now(), who))
@@ -1217,6 +1234,7 @@ def cmd_parts_import(args):
             db.execute("ROLLBACK")
         raise
     emit({"project": name, "plan": args.plan, "added": len(added), "updated": len(updated),
+          "home_changed": sorted(moved, key=lambda m: part_key(m["part"])),
           "missing_from_file": [p["part"] for p in stored if p["part"] in old and p["part"] not in new],
           "rows_without_a_part": [p["part"] for p in stored if not p["function"]],
           "lost": sum(1 for p in stored if p["lost"])})
@@ -1252,6 +1270,36 @@ def cmd_parts_set(args):
             db.execute("ROLLBACK")
         raise
     emit(row)
+
+
+def cmd_parts_unrange(args):
+    who = actor(args)
+    rows = re.fullmatch(r"([0-9]{1,4})-([0-9]{1,4})", args.range)
+    if not rows:
+        usage_error(f"unrange takes A-B, as given to --rows: {args.range}")
+    first, last = int(rows.group(1)), int(rows.group(2))
+    db = connect()
+    name = resolve(db, args.project)
+
+    def ranges():
+        return [f"{r['first_row']}-{r['last_row']}" for r in db.execute(
+            "SELECT * FROM part_ranges WHERE project=? AND plan=? ORDER BY first_row, last_row", (name, args.plan))]
+
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if db.execute("DELETE FROM part_ranges WHERE project=? AND plan=? AND first_row=? AND last_row=?",
+                      (name, args.plan, first, last)).rowcount != 1:
+            raise SystemExit(f"error: {name} has no range {args.range} in plan {args.plan!r}; "
+                             f"stored: {', '.join(ranges()) or 'none'}")
+        part_event(db, name, args.plan, who, "parts:unrange", {"removed": f"{first}-{last}"})
+        out = {"project": name, "plan": args.plan, "removed": f"{first}-{last}", "ranges": ranges(),
+               "lost": sum(1 for p in plan_parts(db, name, args.plan) if p["lost"])}
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+    emit(out)
 
 
 def cmd_parts_list(args):
@@ -2081,6 +2129,12 @@ def parser():
     s.add_argument("--operator", help="the operator's own words; required for OUT")
     s.add_argument("--actor")
     s.set_defaults(func=cmd_parts_set)
+    s = ssub.add_parser("unrange", help="take back a --rows range; it removes no part")
+    s.add_argument("project")
+    s.add_argument("plan")
+    s.add_argument("range", help="A-B, as given to `parts import --rows`")
+    s.add_argument("--actor")
+    s.set_defaults(func=cmd_parts_unrange)
     s = ssub.add_parser("list", help="the parts as JSON; `lost` says why one has no home")
     s.add_argument("project")
     s.add_argument("plan", nargs="?")
