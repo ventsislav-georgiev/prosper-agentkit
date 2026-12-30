@@ -292,6 +292,7 @@ Everything reads only.
 | `guard-examples` | example config files for the guards, recommended settings and a REVIEW.md template, copied into the kit's config folder |
 | `stuckguard-tools`, `-hook`, `-allow` | `stuckguard`, which runs a build or test command with a hard deadline and wakes its caller when the command goes quiet, a hook that arms it on build and test commands, and the allow rule for that arm statement |
 | `callbudget-hook` | a hook that reminds a `worker-*` subagent to hand off from its 60th tool call and denies all but the handoff from its 80th |
+| `waitguard-hook` | a hook that refuses a subagent's second wait of a turn when it would let the prompt cache lapse |
 | `slack-tools` | `slack-say.py` |
 | `prosper-rules` | how to use `ProsperApp ctl` |
 | `mcpbridge-tools` | `mcpbridge`, a stdio MCP server that keeps a remote MCP server's calls alive across network switches |

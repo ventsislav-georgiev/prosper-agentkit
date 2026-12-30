@@ -3,7 +3,7 @@ id          = "io.github.ventsislav-georgiev.prosper-agentkit"
 name        = "prosper-agentkit"
 title       = "Prosper Agent Kit"
 description = "Guard hooks, safe defaults and named workers for Claude Code."
-version     = "0.4.67"
+version     = "0.4.68"
 author      = "Ventsislav Georgiev"
 license     = "MIT"
 
@@ -185,6 +185,15 @@ kind    = "hook"
 event   = "PreToolUse"
 matcher = "*"
 run     = "hooks/callbudget.sh"
+timeout = 10
+
+# One wait per turn for subagents: a later wait that would let the prompt cache lapse is refused.
+[[contributes.kit.pieces]]
+id      = "waitguard-hook"
+kind    = "hook"
+event   = "PreToolUse"
+matcher = "Bash"
+run     = "hooks/waitguard.sh"
 timeout = 10
 
 # The one rule the stuckguard-hook's arm statement needs (it runs nothing itself); the hook needs this piece, so

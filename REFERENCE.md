@@ -205,6 +205,9 @@ piece: you can switch any piece off on the install sheet and keep the rest.
 - `callbudget-hook`: a `PreToolUse` hook for every tool that counts each `worker-*` subagent's tool calls, reminds it
   to hand off from call 60 and denies all but the handoff from call 80. The main session is never counted. See Call
   budget below.
+- `waitguard-hook`: a `PreToolUse` hook for `Bash` that refuses a subagent's second wait of a turn when the turn would
+  then take more than 240 s and the prompt cache would lapse. The first call of a turn and the main session are never
+  refused. See One wait per turn below.
 - `mcpbridge-tools`: the `mcpbridge` command in the kit's bin folder, a stdio MCP server that relays to a remote
   streamable-HTTP MCP server and survives network switches. `mcpbridge <url> [--deadline SECONDS]` (default 120)
   holds each call while the server is unreachable (connection errors, DNS, timeouts, HTTP 404, 502, 503 and 504) and
@@ -667,7 +670,7 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
 - Switch off any piece you do not want on the install sheet; a piece that needs it goes off with it.
 - Run your own script before or after any hook or tool: put an executable file named `<name>.pre` or `<name>.post` in
   `~/.config/prosper-agentkit/hooks/`. `<name>` is the piece id for a hook or the status line (`killguard-hook`,
-  `removeguard-hook`, `cdguard-hook`, `prodguard-hook`, `stuckguard-hook`, `callbudget-hook`, `compactguard-hook`, `worker-rules-hook`, `prs-hook`, `dch-bridge`) and the command name for a tool (`safekill`,
+  `removeguard-hook`, `cdguard-hook`, `prodguard-hook`, `stuckguard-hook`, `callbudget-hook`, `waitguard-hook`, `compactguard-hook`, `worker-rules-hook`, `prs-hook`, `dch-bridge`) and the command name for a tool (`safekill`,
   `saferm`, `gcloud`, `aws`, `kubectl`, `terraform`, `tofu`, `todo.py`, `memory.py`, `pr-watch.sh`, `gh-run-watch.sh`, `k8s-deploy-watch.sh`, `heartbeat-watch.sh`, `slack-say.py`, `ctxprobe.sh`, `usage-audit.py`, `spend-report.py`, `stuckguard`, `autologin`,
   `autologin-launchagent`). A `.pre`
   that exits non-zero stops the run (exit 2 blocks the tool call for a hook); a `.post` sees
@@ -879,6 +882,34 @@ Rollback: `touch <kit state>/callbudget/OFF` (takes effect on the next tool call
 callbudget-hook piece off for new sessions.
 
 The self-test is `bash tests/callbudget.test.sh` in the kit's repository (state in a `mktemp -d` folder).
+
+### One wait per turn
+
+A subagent that sends two or three waits of just under 3 minutes in one turn gets them run one after another. The turn
+passes 5 minutes, the prompt cache lapses and the whole context is written again. The `waitguard-hook` piece refuses
+the wait that would do that. A `Bash` call is refused when all of these hold:
+
+- It waits: a `sleep`, a loop with a `sleep` in it, or the shell builtin `wait`, also inside `bash -c '...'`. Plain
+  `sleep N` counts as N seconds; a call with a loop, a `wait` or a `sleep $N` counts as 180. A command that only names
+  the words (`rg sleep file`), a heredoc's text, a job sent off with `&` and a `run_in_background` call do not wait.
+- An earlier tool call, of any kind, stands in the same assistant message. The first call of a turn is never refused.
+- The seconds since that message was written plus the wait are more than 240, and 300 have not passed yet: by then the
+  cache has lapsed and a refusal would save nothing.
+
+So two short sleeps pass, and so do waits that run side by side. The refusal says that the call did not run and asks
+for it again as the first call of the next turn, where it passes, and not to stop or report because of it.
+
+- Every subagent is covered, whatever its `agent_type`. The main session's calls carry no `agent_id` and always pass.
+- The hook finds the call by its `tool_use_id` in the subagent's transcript, read from its end. It writes nothing.
+- A wait inside a script file or in another language is not seen. A loop that would have ended early is counted as 180
+  all the same; the cost of such a refusal is one more turn.
+- No transcript, a call that is not in it, a broken line or a time in the future lets the call pass.
+
+Rollback: `mkdir -p <kit state>/waitguard && touch <kit state>/waitguard/OFF` (`KIT_STATE_DIR`, else
+`~/.local/share/prosper-agentkit`; takes effect on the next tool call, in every session), then switch the
+waitguard-hook piece off for new sessions.
+
+The self-test is `bash tests/waitguard.test.sh` in the kit's repository (state in a `mktemp -d` folder).
 
 ### Recommended settings
 
