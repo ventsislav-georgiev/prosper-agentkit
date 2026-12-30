@@ -20,6 +20,10 @@ for a plan with a part that has none, and set-status DONE refuses while the entr
 home_changed the parts it moved out of BUILT or OUT; parts unrange <project> <plan> <A-B> takes back a --rows range.
 
 A status changes only through set-status: append, and a set-status note, that would give another one are refused.
+
+Voice messages: todo.py tell <kind> <id> stores the text on stdin once, under the sending session and its project
+(from DCH_SESSION_HARNESS, DCH_SESSION_ALIAS, DCH_SESSION and DCH_SESSION_CWD); exit 0 stored, 5 stored already,
+4 the id holds another text, 2 refused, 1 else. todo.py messages lists them, newest first.
 """
 
 import argparse
@@ -32,6 +36,7 @@ import shutil
 import sqlite3
 import sys
 import time
+import unicodedata
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -173,6 +178,15 @@ CREATE TABLE IF NOT EXISTS part_ranges (  -- the plan rows each `parts import --
   last_row INTEGER NOT NULL,
   PRIMARY KEY (project, plan, first_row, last_row)
 );
+CREATE TABLE IF NOT EXISTS messages (  -- what `tell` stored, e.g. a voice message; no status, `plan` never shows it
+  kind TEXT NOT NULL,
+  id TEXT NOT NULL,
+  project TEXT NOT NULL,       -- empty when no project matched
+  session TEXT NOT NULL,       -- empty when the environment names none
+  text TEXT NOT NULL,
+  sent_at TEXT NOT NULL,
+  PRIMARY KEY (kind, id)
+);
 CREATE INDEX IF NOT EXISTS entries_status ON entries(project, status);
 CREATE INDEX IF NOT EXISTS events_entry ON events(project, entry_id, id);
 """
@@ -182,12 +196,12 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def connect(path=None):
+def connect(path=None, timeout=30):
     path = Path(path or DB)
     path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=30, isolation_level=None)
+    db = sqlite3.connect(path, timeout=timeout, isolation_level=None)
     db.row_factory = sqlite3.Row
-    db.execute("PRAGMA busy_timeout=30000")
+    db.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA)
     migrate(db)
@@ -886,6 +900,92 @@ def cmd_questions(args):
         sql += " AND status=?"
         params.append(args.status)
     emit([dict(r) for r in db.execute(sql + " ORDER BY rowid", params)])
+
+
+# --- messages: text sent to a session from outside, stored once under (kind, id).
+
+MESSAGE_NAME = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._-]{0,31}")
+MESSAGE_BYTES = 12000
+TELL_WAIT = 4  # seconds for a locked database: dch stops the command after 5
+
+
+def message_problem(kind, mid, raw):
+    """(text, None), or (None, why it is refused). `why` never holds the text."""
+    for label, value in (("kind", kind), ("id", mid)):
+        if not MESSAGE_NAME.fullmatch(value):
+            return None, f"{label} takes 1 to 32 of A-Z a-z 0-9 . _ -, not starting with -"
+    if len(raw) > MESSAGE_BYTES:
+        return None, f"the text is over {MESSAGE_BYTES} bytes"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "the text is not UTF-8"
+    if not text:
+        return None, "the text is empty"
+    if any(unicodedata.category(c) == "Cc" and c not in "\n\t" for c in text):
+        return None, "the text holds a control character other than LF and tab"
+    return text, None
+
+
+def message_project(db, names, cwd):
+    """The first session name that is a project, else the longest `paths` claim in the start folder, else the longest
+    project name in one of its folders; an alias gives its queue. Empty when nothing matches; it adds no project."""
+    rows = db.execute("SELECT name, alias_of, paths FROM projects ORDER BY name").fetchall()
+    queue = {r["name"]: r["alias_of"] or r["name"] for r in rows}
+    for name in names:
+        if name in queue:
+            return queue[name]
+    cwd = cwd.lower()
+    claims = [(len(c), r["name"]) for r in rows for c in (l.strip().lower() for l in r["paths"].splitlines())
+              if c and not c.startswith("#") and c in cwd]
+    if not claims:
+        folders = cwd.split("/")
+        claims = [(len(n), n) for n in queue if n and any(n.lower() in f for f in folders)]
+    return queue[max(claims, key=lambda c: c[0])[1]] if claims else ""
+
+
+def store_message(kind, mid, text, env=os.environ):
+    """(exit code, the answer): 0 stored, 5 this message is stored already, 4 the id holds another text."""
+    deadline = time.monotonic() + TELL_WAIT
+    names = [env[k] for k in ("DCH_SESSION_HARNESS", "DCH_SESSION_ALIAS", "DCH_SESSION") if env.get(k)]
+    with closing(connect(timeout=TELL_WAIT)) as db:
+        project = message_project(db, names, env.get("DCH_SESSION_CWD") or "")
+        session = names[0] if names else ""
+        db.execute(f"PRAGMA busy_timeout={max(0, int((deadline - time.monotonic()) * 1000))}")  # what is left
+        out = {"stored": True, "kind": kind, "id": mid, "project": project, "session": session}
+        try:
+            db.execute("INSERT INTO messages(kind,id,project,session,text,sent_at) VALUES(?,?,?,?,?,?)",
+                       (kind, mid, project, session, text, now()))
+            return 0, out
+        except sqlite3.IntegrityError:
+            row = db.execute("SELECT project, session, text FROM messages WHERE kind=? AND id=?", (kind, mid)).fetchone()
+    if row["text"] != text:
+        return 4, {"stored": False, "why": "this kind and id hold another text"}
+    return 5, out | {"project": row["project"], "session": row["session"], "again": True}
+
+
+def cmd_tell(args):
+    try:
+        text, why = message_problem(args.kind, args.id, sys.stdin.buffer.read(MESSAGE_BYTES + 1))
+        code, out = (2, {"stored": False, "why": why}) if why else store_message(args.kind, args.id, text)
+    except Exception as e:  # a locked or broken database too: dch reads one line, never a traceback
+        code, out = 1, {"stored": False, "why": " ".join(str(e).split()) or type(e).__name__}
+    print(json.dumps(out))
+    if not out["stored"]:
+        print("error: " + out["why"], file=sys.stderr)
+    raise SystemExit(code)
+
+
+def cmd_messages(args):
+    if args.limit < 1:
+        usage_error("--limit takes 1 or more")
+    db = connect()
+    want = {"project": resolve(db, args.project) if args.project else None, "session": args.session, "kind": args.kind}
+    want = {k: v for k, v in want.items() if v is not None}
+    where = " WHERE " + " AND ".join(f"{k}=?" for k in want) if want else ""
+    emit([dict(r) for r in db.execute(
+        "SELECT kind,id,project,session,text,sent_at FROM messages" + where + " ORDER BY sent_at DESC, rowid DESC LIMIT ?",
+        [*want.values(), args.limit])])
 
 
 # --- schedules: recurring session jobs (CronCreate dies with its session; the ledger does not).
@@ -1817,7 +1917,7 @@ DAILY_TMP = re.compile(r"\." + DAILY.pattern + r"\.[0-9]+\.tmp(-journal|-wal|-sh
 def row_counts(db):
     have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     return {t: db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-            for t in ("entries", "events", "memories", "questions") if t in have}  # memory.py makes `memories`
+            for t in ("entries", "events", "memories", "messages", "questions") if t in have}  # memory.py makes `memories`
 
 
 def check_copy(path, live):
@@ -2071,6 +2171,19 @@ def parser():
     q.add_argument("--status", choices=("OPEN", "ANSWERED", "DROPPED", "NOTE"))
     q.add_argument("--session", help="only the questions this session asked")
     q.set_defaults(func=cmd_questions)
+
+    # No -h: an id spelled like it would print help and exit 0, which the caller reads as stored.
+    q = sub.add_parser("tell", add_help=False, help="store the message on stdin once: tell <kind> <id>")
+    q.add_argument("kind")
+    q.add_argument("id")
+    q.set_defaults(func=cmd_tell)
+
+    q = sub.add_parser("messages", help="the stored messages as JSON, newest first, text included")
+    q.add_argument("--project")
+    q.add_argument("--session")
+    q.add_argument("--kind")
+    q.add_argument("--limit", type=int, default=20)
+    q.set_defaults(func=cmd_messages)
 
     q = sub.add_parser("stats", help="read-only velocity metrics: lead/cycle, iterations, review fail rate, parks, questions, PRs")
     q.add_argument("project", nargs="?")

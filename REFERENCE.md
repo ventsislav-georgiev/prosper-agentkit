@@ -86,6 +86,16 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   `ask --session <name>` records the asking session (default `$DCH_SESSION`, else none) in the question's `session`
   column; a re-ask keeps the first. `todo.py questions <project> [--status S] [--session <name>]` lists one session's
   questions. Rows made before the column get the asker from `updated_by` when they have no ruling, else none.
+  `todo.py tell <kind> <id>` stores the message on stdin (a voice message, say) once under `(kind, id)`, in a table that
+  `plan` and the heartbeat never show. `kind` and `id` are 1 to 32 of `A-Z a-z 0-9 . _ -`, not starting with `-`; the
+  text is 1 to 12000 bytes of UTF-8 with LF and tab as its only control characters, kept as it came. It prints one JSON
+  line (`stored`, `kind`, `id`, `project`, `session`, `again`; `why` when refused), never the text. Exit 0 stored, 5 this
+  kind, id and text are stored already, 4 the id holds another text, 2 kind, id, text or the call refused, 1 anything
+  else (a database locked for 4 s included). The session is `DCH_SESSION_HARNESS`, else `DCH_SESSION_ALIAS`, else
+  `DCH_SESSION`. The project is the first of those three names that is a project (an alias gives its queue), else the
+  longest `paths` claim found in `DCH_SESSION_CWD`, else the longest project name found in one of its folders, else
+  none; it never adds a project. `todo.py messages [--project P] [--session S] [--kind K] [--limit 20]` prints them as
+  JSON, newest first, text included. dch runs `tell` when its config has `tell_command = <kit bin>/todo.py tell`.
   `todo.py schedule add <project> <name> --cron '<5 fields>' (--prompt <text> | --prompt-file <path>) [--actor <name>]`
   records a recurring session job (unique per project and name; a bad cron, a missing file or a taken name is refused;
   a prompt file's sha256 is stored with it);
@@ -133,8 +143,8 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   the limit cuts the list, stderr says so with the total. Read-only: exit 4 when the ledger is missing, exit 2 for an
   empty text.
   `todo.py backup <file>` writes a copy of the ledger under a temporary name, checks it (it opens read-only, SQLite's
-  `integrity_check` is ok, no fewer entries, events, memories and questions than the ledger had) and only then renames
-  it to `<file>`; a failed check exits 1 and leaves `<file>` as it was. The first `plan` of a local day (not
+  `integrity_check` is ok, no fewer entries, events, memories, messages and questions than the ledger had) and only then
+  renames it to `<file>`; a failed check exits 1 and leaves `<file>` as it was. The first `plan` of a local day (not
   `plan --no-stamp`) does the same to `backups/ledger-YYYY-MM-DD.sqlite3` beside the ledger and keeps the newest 7 files
   with exactly such a name, and any that holds more entries or events than the new one (one `[BACKUP SHRANK]` line says
   so); nothing else in that folder is deleted, except temporary files of a killed daily backup older than a day. With
