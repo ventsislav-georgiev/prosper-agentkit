@@ -351,6 +351,8 @@ piece: you can switch any piece off on the install sheet and keep the rest.
   Needs `workers`: switching `workers` off switches this off too.
 - `prosper-rules`: instruction text for Prosper's control CLI, `ProsperApp ctl` (the binary inside Prosper.app): run
   `describe` first, then the commands (start, read, talk to or resume agent sessions, X-ray search, layouts, settings).
+  It also says how to hand the person a command that needs them (a shell beside the session, closed afterwards), and to
+  ask Prosper about programs, memory, disk and network before `ps` and `top`.
   Changing commands need Prosper's Settings switch "Let agents control Prosper" on; reads never do. The kit has no
   skill piece kind, so this is a rules piece; every worker agent file carries a short pointer to it.
 - `deny-system`: 27 deny rules for disk tools, privilege tools and recursive deletes of top-level folders.
