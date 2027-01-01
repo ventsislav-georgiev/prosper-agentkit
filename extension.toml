@@ -3,7 +3,7 @@ id          = "io.github.ventsislav-georgiev.prosper-agentkit"
 name        = "prosper-agentkit"
 title       = "Prosper Agent Kit"
 description = "Guard hooks, safe defaults and named workers for Claude Code."
-version     = "0.4.70"
+version     = "0.4.71"
 author      = "Ventsislav Georgiev"
 license     = "MIT"
 
@@ -126,6 +126,25 @@ id      = "compactguard-hook"
 kind    = "hook"
 event   = "PreCompact"
 run     = "hooks/compactguard.py"
+timeout = 10
+needs   = ["compactguard-load-hook", "compactguard-load-2-hook"]
+
+# After a compaction: load the session's standing rules again. Two pieces because Claude Code caps each hook's output;
+# the PreCompact piece needs both, so a summary never leaves out rules that nothing loads.
+[[contributes.kit.pieces]]
+id      = "compactguard-load-hook"
+kind    = "hook"
+event   = "SessionStart"
+matcher = "compact"
+run     = "hooks/compactguard.py"
+timeout = 10
+
+[[contributes.kit.pieces]]
+id      = "compactguard-load-2-hook"
+kind    = "hook"
+event   = "SessionStart"
+matcher = "compact"
+run     = "hooks/compactguard-part2.sh"
 timeout = 10
 
 [[contributes.kit.pieces]]

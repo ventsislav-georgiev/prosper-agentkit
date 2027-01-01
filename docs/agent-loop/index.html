@@ -286,7 +286,7 @@ const P = [
           '- <b>prodguard</b>: <code>gcloud</code> <code>aws</code> <code>kubectl</code> <code>terraform</code> <code>tofu</code>; <b>production writes stop</b>',
           '- <b>killguard</b>: no <code>pkill</code> or <code>killall</code>; <code>safekill</code> instead',
           '- <b>removeguard</b>: no <code>rm -r $VAR</code>; <code>saferm</code> instead',
-          '- <b>compactguard</b>: caps the compaction summary',
+          '- <b>compactguard</b>: caps the compaction summary, loads the standing rules again',
           '<i>A seat belt, not real protection.</i> The agents <b>know what to do</b>; guards make sure they do it <b>every time</b>.'],
     big: ['exit 77', 'a production write waits for me'],
     show: '<b>guard table</b> in the kit’s README', c: 'var(--c-guard)', next: 'That’s the code. But some things nobody asks for: they have to be watched.' },

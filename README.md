@@ -160,7 +160,7 @@ The session checks its watchers are alive about every 5 minutes.
 | killguard | `pkill` and `killall`, which match every process whose command line holds the pattern, other sessions included | `kill <pid>` for a process you started, or `safekill` |
 | removeguard | `rm -r $VAR`, `rm -r $(...)` and recursive deletes of top-level folders, repos and worktrees | a literal path, `${VAR:?}`, or `saferm` |
 | prodguard | `gcloud`, `aws`, `kubectl`, `terraform` and `tofu` writing to a production target from your `prodguard.conf` | the guarded copies; reads pass, a production write exits 77 and is handed to you |
-| compactguard | a compaction summary that grows without bound | the oversized summary is archived and a shorter one is asked for |
+| compactguard | a compaction summary that grows without bound | the oversized summary is archived and a shorter one is asked for; standing rules move to a file that is loaded again after each compaction |
 
 - **Permission rules:** about a hundred allow and deny entries on top: no reading secret files, no disk or privilege
   tools, asking before deleting a GitHub repo or release.
@@ -287,7 +287,7 @@ Everything reads only.
 | `killguard-tools`, `-hook`, `-rules` | `safekill`, a hook denying `pkill` and `killall`, and the matching rules |
 | `removeguard-tools`, `-hook`, `-rules` | `saferm`, a hook denying unsafe recursive deletes, and the matching rules |
 | `prodguard-tools`, `-hook`, `-rules` | guarded cloud CLIs, a hook denying the ways around them, and the matching rules |
-| `compactguard-hook`, `-rules` | a `PreCompact` hook that caps the summary, and the matching rules |
+| `compactguard-hook`, `-load-hook`, `-load-2-hook`, `-rules` | a `PreCompact` hook that caps the summary, two `SessionStart` hooks that load the session's standing rules again after a compaction, and the matching rules |
 | `deny-system`, `deny-secrets`, `ask-destructive-gh`, `allow-readonly`, `allow-git`, `allow-build`, `allow-network` | permission rules in `~/.claude/settings.json`; rules you already have stay |
 | `guard-examples` | example config files for the guards, recommended settings and a REVIEW.md template, copied into the kit's config folder |
 | `stuckguard-tools`, `-hook`, `-allow` | `stuckguard`, which runs a build or test command with a hard deadline and wakes its caller when the command goes quiet, a hook that arms it on build and test commands, and the allow rule for that arm statement |

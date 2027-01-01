@@ -27,13 +27,15 @@ only state transitions; REFERENCE.md, under Monitors, has their flags and exit c
   the next action (named on its last line). Arm it with `--detach <pr> [owner/repo] [dir]`; your heartbeat wakes you
   at its end, else a background `--follow <pr>` does. `--audit [owner]` and `--threads <pr> [owner/repo]` list what
   is owed. An `ask the operator:` line is a high-risk PR (see the production-change rules).
+  It merges any other PR by itself once approved and green: never arm it on one that waits for the operator's word.
 - `$KIT_BIN/gh-run-watch.sh <run-id> [owner/repo]`, `$KIT_BIN/k8s-deploy-watch.sh <context> <namespace> <deployment>`.
 
 - Never park a watcher in a session scratchpad: it is wiped between sessions.
 - Re-check watchers on every heartbeat sweep and restart any that died. A watcher with no terminal state takes a
   deadline. An unreachable backend is not a transition: go quiet, announce the recovery.
 - Open PRs ready for review, never `--draft`, other teams' repos too.
-- Every open PR you authored has a live `pr-watch.sh --detach` watch: re-arm them and run `pr-watch.sh --audit` after a restart or compaction.
+- Every open PR you authored has a live `pr-watch.sh --detach` watch, except one that waits for the operator's word (the
+  heartbeat's `--audit` covers it): re-arm them and run `pr-watch.sh --audit` after a restart or compaction.
 - Resolve review findings yourself: fix, or decline with evidence, then resolve the thread. Never park a PR on an
   operator question while it has open threads.
 - A `pr-watch.sh` exit 3 is the next action, not a note. Never cut a watcher's output with `tail -n`: a Monitor on `tail -n +1 -F <log>` shows every line.
@@ -150,10 +152,11 @@ reprioritised, and every one stays planned and pending until it is done.
     the operator, never to a worker.
   - Pass: the entry stays IN PROGRESS until the merge closes it. When the deliverable is a PR, arm
     `pr-watch.sh --detach` in the same action (a worker's backgrounded processes die when it reports).
-  - Fail: the entry stays IN PROGRESS; after the `--verdict fail` event, re-dispatch it to a fresh worker with the
-    critique, the missing evidence and the narrowed search in the prompt; it reads the previous worker's deliverable
-    file. SendMessage to the same worker only within 5 minutes of its report (its prompt cache lasts 5 minutes; a
-    later wake re-writes its whole context).
+  - Fail: if the PR has auto-merge or a watch armed, disarm first (`gh pr merge <n> --disable-auto`, stop the watch),
+    or it merges while you write. The entry stays IN PROGRESS; after the `--verdict fail` event, re-dispatch it to a
+    fresh worker with the critique, the missing evidence and the narrowed search in the prompt; it reads the previous
+    worker's deliverable file. SendMessage to the same worker only within 5 minutes of its report (its prompt cache
+    lasts 5 minutes; a later wake re-writes its whole context).
 - A worker stays short and hands off: every call re-reads its whole context, so cost grows with the square of its
   length. Size an entry so one worker finishes it in about 60 tool calls, and split it before dispatch when it will
   not. A worker past that reports `HANDOFF` with its deliverable file; dispatch a fresh worker for the remainder under

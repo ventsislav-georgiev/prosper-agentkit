@@ -41,9 +41,17 @@ piece: you can switch any piece off on the install sheet and keep the rest.
 - `compactguard-hook`: a `PreCompact` hook that keeps the compaction summary from growing without bound. When the
   previous summary is over 50,000 characters it saves it to a `compact-archive` folder next to the session transcript
   and asks for a new one of at most 35,000 characters that keeps open work in full and points at the archive for
-  finished work. Under the budget it prints nothing; it never blocks a compaction. `compactguard.py --test` checks it.
-- `compactguard-rules`: instruction text: follow those summary instructions and search the archive before reopening
-  finished work. Needs `compactguard-hook`.
+  finished work. Under the budget it prints nothing; it never blocks a compaction. While the session has a
+  `standing-rules.md` beside that folder, it asks every time for a summary of at most 25,000 characters that leaves those
+  rules out and lists only what changed in them. `compactguard.py --test` checks it. Needs `compactguard-load-hook` and
+  `compactguard-load-2-hook`.
+- `compactguard-load-hook`, `compactguard-load-2-hook`: two `SessionStart` hooks that run after a compaction only and load
+  `standing-rules.md` again, in two parts because Claude Code caps each hook's output; together they hold about 19,000
+  characters, and a longer file ends with a line saying how much is not shown. With no such file and a previous
+  summary over 50,000 characters, the first asks the session to make it. The hooks only read the
+  file, the session writes it, and a subagent's compaction neither reads nor mentions it.
+- `compactguard-rules`: instruction text: follow those summary instructions, search the archive before reopening
+  finished work, and keep `standing-rules.md` current. Needs `compactguard-hook`.
 - `worker-rules-hook`: a `SubagentStart` hook that hands `worker-rules.md` from the kit's config folder
   (`~/.config/prosper-agentkit/worker-rules.md`) to every subagent at start, as added context. Workers run without the
   CLAUDE.md files, so this is the one place for rules all of them share. With no file it sends the kit's
@@ -672,7 +680,7 @@ poll every 5 minutes or less and exit when the subject reaches an end state.
 - Switch off any piece you do not want on the install sheet; a piece that needs it goes off with it.
 - Run your own script before or after any hook or tool: put an executable file named `<name>.pre` or `<name>.post` in
   `~/.config/prosper-agentkit/hooks/`. `<name>` is the piece id for a hook or the status line (`killguard-hook`,
-  `removeguard-hook`, `cdguard-hook`, `prodguard-hook`, `stuckguard-hook`, `callbudget-hook`, `waitguard-hook`, `compactguard-hook`, `worker-rules-hook`, `prs-hook`, `dch-bridge`) and the command name for a tool (`safekill`,
+  `removeguard-hook`, `cdguard-hook`, `prodguard-hook`, `stuckguard-hook`, `callbudget-hook`, `waitguard-hook`, `compactguard-hook`, `compactguard-load-hook`, `compactguard-load-2-hook`, `worker-rules-hook`, `prs-hook`, `dch-bridge`) and the command name for a tool (`safekill`,
   `saferm`, `gcloud`, `aws`, `kubectl`, `terraform`, `tofu`, `todo.py`, `memory.py`, `pr-watch.sh`, `gh-run-watch.sh`, `k8s-deploy-watch.sh`, `heartbeat-watch.sh`, `slack-say.py`, `ctxprobe.sh`, `usage-audit.py`, `spend-report.py`, `stuckguard`, `autologin`,
   `autologin-launchagent`). A `.pre`
   that exits non-zero stops the run (exit 2 blocks the tool call for a hook); a `.post` sees
